@@ -18,18 +18,25 @@ const (
 	MaxIDLength    = 128
 )
 
-// ResolveUserID returns a trusted user identifier.
-// allowQuery enables ?user_id= for development; disable it anywhere clients are untrusted.
+// errMissingUserID is returned by ResolveUserID when no user identity was sent.
+var errMissingUserID = fmt.Errorf("missing trusted user identity: set %s header", UserIDHeader)
+
+// ResolveUserID returns a trusted, validated user identifier. The ID ends up in
+// Redis keys, cache keys, idempotency scopes and audit events, so it must pass
+// ValidateUserID. allowQuery enables ?user_id= for development; disable it anywhere
+// clients are untrusted.
 func ResolveUserID(r *http.Request, allowQuery bool) (string, error) {
-	if userID := strings.TrimSpace(r.Header.Get(UserIDHeader)); userID != "" {
-		return userID, nil
+	userID := strings.TrimSpace(r.Header.Get(UserIDHeader))
+	if userID == "" && allowQuery {
+		userID = strings.TrimSpace(r.URL.Query().Get("user_id"))
 	}
-	if allowQuery {
-		if userID := strings.TrimSpace(r.URL.Query().Get("user_id")); userID != "" {
-			return userID, nil
-		}
+	if userID == "" {
+		return "", errMissingUserID
 	}
-	return "", fmt.Errorf("missing trusted user identity: set %s header", UserIDHeader)
+	if err := ValidateUserID(userID); err != nil {
+		return "", err
+	}
+	return userID, nil
 }
 
 // ResolveTenantID returns the hierarchical tenant. Query ?tenant_id= is gated by
@@ -49,16 +56,31 @@ func ResolveTenantID(r *http.Request, allowQuery bool) (string, error) {
 }
 
 // ValidateID rejects empty, oversized, or charset-unsafe identifiers so they
-// cannot inject Redis keys or hash tags.
+// cannot inject Redis keys or hash tags. It is the tenant ID rule. Allowed:
+// Unicode letters, combining marks and digits plus - _ . : @ + (so email-style
+// IDs work), at most MaxIDLength bytes of UTF-8. Never allowed: '|' (the
+// tenant|user key separator, so a tenant ID never contains it), '{' '}' (Redis
+// Cluster hash tags), '/', whitespace and control characters.
 func ValidateID(kind, id string) error {
+	return validateID(kind, id, false)
+}
+
+// ValidateUserID is ValidateID for user IDs, which may also contain '|' (IdP
+// subjects such as "auth0|5f7c..."). Keys stay unambiguous because the tenant
+// always comes first and cannot contain '|'.
+func ValidateUserID(id string) error {
+	return validateID("user id", id, true)
+}
+
+func validateID(kind, id string, allowPipe bool) error {
 	if id == "" {
 		return fmt.Errorf("empty %s", kind)
 	}
 	if len(id) > MaxIDLength {
-		return fmt.Errorf("%s exceeds maximum length %d", kind, MaxIDLength)
+		return fmt.Errorf("%s exceeds maximum length %d bytes", kind, MaxIDLength)
 	}
 	for _, r := range id {
-		if !isAllowedIDRune(r) {
+		if !isAllowedIDRune(r) && (!allowPipe || r != '|') {
 			return fmt.Errorf("invalid %s", kind)
 		}
 	}
@@ -67,9 +89,9 @@ func ValidateID(kind, id string) error {
 
 func isAllowedIDRune(r rune) bool {
 	switch {
-	case unicode.IsLetter(r), unicode.IsDigit(r):
+	case unicode.IsLetter(r), unicode.IsMark(r), unicode.IsDigit(r):
 		return true
-	case r == '-' || r == '_' || r == '.' || r == ':':
+	case r == '-' || r == '_' || r == '.' || r == ':' || r == '@' || r == '+':
 		return true
 	default:
 		return false
