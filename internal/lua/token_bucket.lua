@@ -1,4 +1,4 @@
--- KEYS[1] = user key (e.g., "rate:user123")
+-- KEYS[1] = user key (e.g., "rate:flat:user123")
 -- ARGV[1] = capacity
 -- ARGV[2] = refill_rate (tokens per second)
 -- ARGV[3] = current timestamp (milliseconds)

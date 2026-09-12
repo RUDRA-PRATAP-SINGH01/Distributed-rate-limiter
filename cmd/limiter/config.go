@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/auth"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/logging"
 )
 
@@ -34,6 +35,7 @@ type Config struct {
 	AllowQueryUserID   bool
 	StrictConfig       bool
 	StrictSecurity     bool
+	InsecureDevMode    bool // allows empty/dev keys with a loud warning; local dev only
 	TLSCertFile        string
 	TLSKeyFile         string
 
@@ -79,7 +81,8 @@ func LoadConfig() Config {
 		EnableAdminAPI:     getEnv("ENABLE_ADMIN_API", "true") == "true",
 		AdminHost:          getEnv("ADMIN_HOST", "127.0.0.1"),
 		AdminPort:          mustParseIntEnv("ADMIN_PORT", "8082", strict),
-		// Default is a dev placeholder only — override in any shared or production environment.
+		// Dev placeholder default: validateSecurity refuses it unless INSECURE_DEV_MODE=true,
+		// and in dev mode it still keeps the admin API behind a key (empty would disable auth).
 		AdminAPIKey:        getEnv("ADMIN_API_KEY", "dev-key-change-in-prod"),
 		OverrideCacheTTLMs: mustParseIntEnv("OVERRIDE_CACHE_TTL_MS", "5000", strict),
 
@@ -89,6 +92,7 @@ func LoadConfig() Config {
 		AllowQueryUserID:   getEnv("ALLOW_QUERY_USER_ID", "false") == "true",
 		StrictConfig:       strict,
 		StrictSecurity:     getEnv("STRICT_SECURITY", "false") == "true",
+		InsecureDevMode:    getEnv("INSECURE_DEV_MODE", "false") == "true",
 		TLSCertFile:        getEnv("TLS_CERT_FILE", ""),
 		TLSKeyFile:         getEnv("TLS_KEY_FILE", ""),
 		GlobalCapacity:     mustParseIntEnv("GLOBAL_CAPACITY", "1000000", strict),
@@ -101,22 +105,15 @@ func LoadConfig() Config {
 		EndpointRefillRate: mustParseFloatEnv("ENDPOINT_REFILL_RATE", "0.5", strict),
 	}
 
-	if cfg.StrictSecurity && cfg.InternalAPIKey == "" {
-		logging.Fatal("STRICT_SECURITY=true requires INTERNAL_API_KEY")
+	weak, err := validateSecurity(cfg)
+	if err != nil {
+		logging.Fatal("refusing to start: " + err.Error())
 	}
-	if cfg.StrictSecurity && cfg.EnableAdminAPI && (cfg.AdminAPIKey == "" || cfg.AdminAPIKey == "dev-key-change-in-prod") {
-		logging.Fatal("STRICT_SECURITY=true requires a non-default ADMIN_API_KEY when ADMIN_API is enabled")
-	}
-	if cfg.InternalAPIKey == "" {
-		logging.Warn(context.Background(), "INTERNAL_API_KEY is not set — /check endpoints are reachable without authentication",
+	for _, env := range weak {
+		logging.Warn(context.Background(), "INSECURE_DEV_MODE: "+env+" is empty or a public dev placeholder — NEVER run this configuration outside local development",
 			"component", "limiter",
-			"security_dev_mode", true,
-		)
-	}
-	if cfg.EnableAdminAPI && (cfg.AdminAPIKey == "" || cfg.AdminAPIKey == "dev-key-change-in-prod") {
-		logging.Warn(context.Background(), "ADMIN_API_KEY is using default dev placeholder — admin endpoints are insecure",
-			"component", "limiter",
-			"security_dev_mode", true,
+			"insecure_dev_mode", true,
+			"weak_key", env,
 		)
 	}
 	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" {
@@ -135,6 +132,17 @@ func LoadConfig() Config {
 	}
 
 	return cfg
+}
+
+// validateSecurity rejects empty or dev-placeholder API keys. INTERNAL_API_KEY is
+// always required; ADMIN_API_KEY only when the admin API is enabled. With
+// InsecureDevMode the weak env names are returned for warnings instead.
+func validateSecurity(cfg Config) ([]string, error) {
+	secrets := []auth.Secret{{Env: "INTERNAL_API_KEY", Value: cfg.InternalAPIKey}}
+	if cfg.EnableAdminAPI {
+		secrets = append(secrets, auth.Secret{Env: "ADMIN_API_KEY", Value: cfg.AdminAPIKey})
+	}
+	return auth.CheckSecrets(cfg.StrictSecurity, cfg.InsecureDevMode, secrets...)
 }
 
 func getEnv(key, defaultVal string) string {

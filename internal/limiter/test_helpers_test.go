@@ -96,7 +96,7 @@ func newMR(t *testing.T) (*miniredis.Miniredis, redis.UniversalClient) {
 func readTokenBucketState(t *testing.T, rdb redis.UniversalClient, userID string) (tokensStr string, lastRefillStr string) {
 	t.Helper()
 	ctx := context.Background()
-	key := fmt.Sprintf("rate:%s", userID)
+	key := flatBucketKey(userID)
 	vals, err := rdb.HMGet(ctx, key, "tokens", "last_refill").Result()
 	if err != nil {
 		t.Fatalf("HMGet(%s): %v", key, err)

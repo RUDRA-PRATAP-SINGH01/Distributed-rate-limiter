@@ -15,6 +15,7 @@ import (
 
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/audit"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/auth"
+	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/identity"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/logging"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/override"
 	"github.com/redis/go-redis/v9"
@@ -81,6 +82,16 @@ func registerLimitRoutes(mux *http.ServeMux, cfg Config, store *override.Store, 
 	})
 }
 
+func validateOverrideID(level, id string) error {
+	switch level {
+	case "user":
+		return identity.ValidateUserID(id)
+	case "tenant":
+		return identity.ValidateID("tenant id", id)
+	}
+	return nil
+}
+
 func handleLimitOverride(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -91,6 +102,13 @@ func handleLimitOverride(
 ) {
 	if !auth.SecureCompare(r.Header.Get(auth.APIKeyHeader), apiKey) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	// User and tenant overrides are keyed by the same IDs the check handlers
+	// accept, so reject anything ResolveUserID/ResolveTenantID would reject.
+	// Checked after auth so unauthenticated callers always get 401.
+	if err := validateOverrideID(level, id); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 

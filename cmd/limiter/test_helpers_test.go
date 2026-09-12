@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -12,14 +11,12 @@ import (
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/audit"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/auth"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/circuitbreaker"
-	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/identity"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/limiter"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/override"
 	redisclient "github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/redis"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
-	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
 type testFixture struct {
@@ -85,7 +82,10 @@ func newTestFixture(t *testing.T, overrideCfg func(*Config)) (*testFixture, func
 	cbCfg.ConsecutiveFailures = 2
 	redisCircuit = circuitbreaker.NewBreaker(circuitbreaker.NewLocalStore(cbCfg))
 
+	// Synchronous audit: the check handlers record decisions, and async workers
+	// would write to Redis after the response (racing snapshots and cleanup).
 	auditCfg := audit.DefaultConfig()
+	auditCfg.Async = false
 	auditStore = audit.NewStore(rdb, auditCfg)
 
 	switch cfg.Algorithm {
@@ -129,126 +129,10 @@ func newTestFixture(t *testing.T, overrideCfg func(*Config)) (*testFixture, func
 		})
 	})
 
-	mainMux.HandleFunc("/check", auth.RequireAPIKey(cfg.InternalAPIKey, func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		ctx := r.Context()
-		userID, err := identity.ResolveUserID(r, cfg.AllowQueryUserID)
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-			return
-		}
-		if r.URL.Query().Get("idempotent_replay") == "true" {
-			w.Header().Set("Content-Type", "application/json")
-			setRateLimitHeaders(w, rateLimitLimitHeader(cfg), cfg.Capacity)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"allowed":   true,
-				"remaining": cfg.Capacity,
-				"replay":    true,
-			})
-			return
-		}
-		if !checkRedisCircuit(ctx, w, oteltrace.SpanFromContext(ctx)) {
-			return
-		}
-		allowed, remaining, retryAfter, err := allowWithRetryAfter(ctx, limiterInstance, userID)
-		recordRedisCircuit(ctx, err, start)
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			json.NewEncoder(w).Encode(map[string]string{"error": "Rate limiter unavailable"})
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		setRateLimitHeaders(w, rateLimitLimitHeader(cfg), remaining)
-		if !allowed {
-			w.Header().Set("Retry-After", retryAfterHeader(cfg, retryAfter))
-			w.WriteHeader(http.StatusTooManyRequests)
-			json.NewEncoder(w).Encode(map[string]string{"error": "Too many requests"})
-			return
-		}
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"allowed":   true,
-			"remaining": remaining,
-		})
-	}))
-
+	// Same handlers main() registers, so tests exercise production code paths.
+	mainMux.HandleFunc("/check", auth.RequireAPIKey(cfg.InternalAPIKey, checkHandler(cfg)))
 	if cfg.EnableHierarchical {
-		mainMux.HandleFunc("/check_hierarchical", auth.RequireAPIKey(cfg.InternalAPIKey, func(w http.ResponseWriter, r *http.Request) {
-			start := time.Now()
-			ctx := r.Context()
-			userID, err := identity.ResolveUserID(r, cfg.AllowQueryUserID)
-			if err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-				return
-			}
-			tenantID, err := identity.ResolveTenantID(r, cfg.AllowQueryUserID)
-			if err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-				return
-			}
-			endpoint := r.URL.Query().Get("endpoint")
-			if endpoint == "" {
-				endpoint = "default"
-			}
-			if r.URL.Query().Get("idempotent_replay") == "true" {
-				capacities, _ := effectiveHierarchicalLimits(r.Context(), cfg, overrideStore, tenantID, userID, endpoint)
-				limitHeader := effectiveHierarchicalLimitHeader(capacities)
-				remaining := capacities[0]
-				for _, cap := range capacities[1:] {
-					if cap < remaining {
-						remaining = cap
-					}
-				}
-				w.Header().Set("Content-Type", "application/json")
-				setRateLimitHeaders(w, limitHeader, remaining)
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"allowed":   true,
-					"remaining": remaining,
-					"replay":    true,
-				})
-				return
-			}
-			if !checkRedisCircuit(ctx, w, oteltrace.SpanFromContext(ctx)) {
-				return
-			}
-			globalKey := "rate:global"
-			tenantKey := fmt.Sprintf("rate:tenant:%s", tenantID)
-			userKey := fmt.Sprintf("rate:user:%s", userID)
-			endpointKey := fmt.Sprintf("rate:endpoint:%s:%s", tenantID, endpoint)
-			capacities, refillRates := effectiveHierarchicalLimits(r.Context(), cfg, overrideStore, tenantID, userID, endpoint)
-			allowed, remaining, err := hierarchicalLimiter.AllowWithParams(
-				ctx,
-				[]string{globalKey, tenantKey, userKey, endpointKey},
-				capacities,
-				refillRates,
-			)
-			recordRedisCircuit(ctx, err, start)
-			if err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				json.NewEncoder(w).Encode(map[string]string{"error": "Hierarchical rate limiter unavailable"})
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			setRateLimitHeaders(w, effectiveHierarchicalLimitHeader(capacities), remaining)
-			if !allowed {
-				w.Header().Set("Retry-After", retryAfterForHierarchical(cfg))
-				w.WriteHeader(http.StatusTooManyRequests)
-				json.NewEncoder(w).Encode(map[string]string{"error": "Too many requests (hierarchical limit)"})
-				return
-			}
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"allowed":   true,
-				"remaining": remaining,
-				"message":   "Request allowed by all levels",
-			})
-		}))
+		mainMux.HandleFunc("/check_hierarchical", auth.RequireAPIKey(cfg.InternalAPIKey, hierarchicalCheckHandler(cfg)))
 	}
 
 	mainSrv := httptest.NewServer(mainMux)
@@ -336,4 +220,24 @@ func assertRedisSnapshotEqual(t *testing.T, before, after map[string]string) {
 			t.Fatalf("Redis state mutated: key %q changed from %q to %q", k, vBefore, vAfter)
 		}
 	}
+}
+
+// get sends an authenticated GET to the main server and returns the status code.
+// pathAndQuery is appended to mainURL; headers maps header name to value.
+func (f *testFixture) get(t *testing.T, pathAndQuery string, headers map[string]string) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, f.mainURL+pathAndQuery, nil)
+	if err != nil {
+		t.Fatalf("failed to create request: %v", err)
+	}
+	req.Header.Set("X-API-Key", f.cfg.InternalAPIKey)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to perform request: %v", err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
 }

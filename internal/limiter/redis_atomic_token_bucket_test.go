@@ -59,7 +59,7 @@ func TestTokenBucket_Init_FreshKeyFullCapacity(t *testing.T) {
 			uid := fmt.Sprintf("init-fresh-%d", cap)
 
 			// Before first call: key must not exist.
-			if keyExists(t, rdb, "rate:"+uid) {
+			if keyExists(t, rdb, flatBucketKey(uid)) {
 				t.Fatal("key should not exist before first Allow")
 			}
 
@@ -76,7 +76,7 @@ func TestTokenBucket_Init_FreshKeyFullCapacity(t *testing.T) {
 			if tokStr == "" {
 				t.Fatal("tokens field not written to Redis after Allow")
 			}
-			ttl := readTTL(t, rdb, "rate:"+uid)
+			ttl := readTTL(t, rdb, flatBucketKey(uid))
 			if ttl <= 0 {
 				t.Fatalf("expected positive TTL, got %d", ttl)
 			}
@@ -155,7 +155,7 @@ func TestTokenBucket_FractionalRefill_PreservesSubTokenState(t *testing.T) {
 			ctx := context.Background()
 			tb, rdb, _ := newTB(t, 5, tc.rate)
 			uid := fmt.Sprintf("frac-preserve-%.3f", tc.rate)
-			key := "rate:" + uid
+			key := flatBucketKey(uid)
 
 			const stepMs = 50
 			for step := 1; step <= 3; step++ {
@@ -203,7 +203,7 @@ func TestTokenBucket_FractionalRefill_EventuallyAllows(t *testing.T) {
 			ctx := context.Background()
 			tb, rdb, _ := newTB(t, 5, tc.rate)
 			uid := fmt.Sprintf("frac-allow-%.3f", tc.rate)
-			key := "rate:" + uid
+			key := flatBucketKey(uid)
 
 			// Seed to 0.9 tokens, so < 1.0 (denied)
 			currentTime := time.Now().UnixMilli()
@@ -250,7 +250,7 @@ func TestTokenBucket_MillisecondPrecision(t *testing.T) {
 	ctx := context.Background()
 	tb, rdb, _ := newTB(t, 10, 10.0) // 10 tokens/s
 	uid := "ms-precision"
-	key := "rate:" + uid
+	key := flatBucketKey(uid)
 
 	// Seed 0 tokens, last_refill at currentTime - 50ms.
 	currentTime := time.Now().UnixMilli()
@@ -324,7 +324,7 @@ func TestTokenBucket_RejectionDeductsNothing(t *testing.T) {
 	ctx := context.Background()
 	tb, rdb, _ := newTB(t, 3, 0.0) // exact 0 refill rate
 	uid := "rejection-deduct"
-	key := "rate:" + uid
+	key := flatBucketKey(uid)
 
 	// Seed exactly 0.0 tokens and last_refill 100ms in the past.
 	now := time.Now().UnixMilli()
@@ -706,5 +706,41 @@ func TestTokenBucket_UsesRedisTimeNotClientClock(t *testing.T) {
 	}
 	if ok {
 		t.Fatal("4th post-refill request should be denied (only 3 refilled)")
+	}
+}
+
+// A flat /check user whose ID equals a hierarchical key suffix ("global",
+// "tenant:acme", "user:acme|bob") must get its own bucket. With the old
+// "rate:<user>" key the flat script rewrote rate:global with the flat capacity,
+// so one flat user could 429 every hierarchical caller in the fleet.
+func TestFlatBucket_DoesNotShareHierarchicalKeys(t *testing.T) {
+	tb, rdb, _ := newTB(t, 1, 0.0001)
+	hl := NewHierarchicalLimiter(rdb, 1000, 100, 10, 5, 1, 1, 1, 1)
+	ctx := context.Background()
+	keys := []string{"rate:global", "rate:tenant:acme", "rate:user:acme|bob", "rate:endpoint:acme|/x"}
+	caps := []int{1000, 100, 10, 5}
+	rates := []float64{1, 1, 1, 1}
+
+	for _, uid := range []string{"global", "tenant:acme", "user:acme|bob", "endpoint:acme|/x"} {
+		for i := 0; i < 3; i++ { // drain the flat bucket (capacity 1)
+			if _, _, err := tb.Allow(ctx, uid); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !keyExists(t, rdb, flatBucketKey(uid)) {
+			t.Fatalf("flat bucket %q not created", flatBucketKey(uid))
+		}
+	}
+	for _, k := range keys {
+		if keyExists(t, rdb, k) {
+			t.Fatalf("flat traffic wrote hierarchical key %q", k)
+		}
+	}
+	allowed, _, err := hl.AllowWithParams(ctx, keys, caps, rates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !allowed {
+		t.Fatal("hierarchical request denied after flat users drained their own buckets")
 	}
 }

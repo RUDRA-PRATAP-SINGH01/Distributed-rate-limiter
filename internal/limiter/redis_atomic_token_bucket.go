@@ -26,6 +26,15 @@ type RedisAtomicTokenBucket struct {
 	script     *redis.Script
 }
 
+// flatBucketKey is the Redis key of a flat /check token bucket. The "flat:"
+// segment keeps it out of the hierarchical namespace (rate:global,
+// rate:tenant:<t>, rate:user:<t>|<u>, rate:endpoint:<t>|<e>): user IDs may
+// contain ':', so a bare "rate:<user>" let the user "global" or "tenant:acme"
+// share, and drain, a hierarchical bucket.
+func flatBucketKey(userID string) string {
+	return "rate:flat:" + userID
+}
+
 func NewRedisAtomicTokenBucket(rdb redis.UniversalClient, capacity int, refillRate float64) *RedisAtomicTokenBucket {
 	return &RedisAtomicTokenBucket{
 		rdb:        rdb,
@@ -36,7 +45,7 @@ func NewRedisAtomicTokenBucket(rdb redis.UniversalClient, capacity int, refillRa
 }
 
 func (tb *RedisAtomicTokenBucket) Allow(ctx context.Context, userID string) (bool, int, error) {
-	key := fmt.Sprintf("rate:%s", userID)
+	key := flatBucketKey(userID)
 	now := time.Now().UnixMilli()
 
 	start := time.Now()

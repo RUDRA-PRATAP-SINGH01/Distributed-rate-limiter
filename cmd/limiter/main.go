@@ -19,15 +19,12 @@ import (
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/audit"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/auth"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/circuitbreaker"
-	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/identity"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/limiter"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/logging"
-	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/metrics"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/override"
 	redisclient "github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/redis"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/telemetry"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"go.opentelemetry.io/otel/attribute"
 )
 
 // hierarchicalAllowedOn returns an error if the configured Redis mode cannot support multi-key atomic EVAL.
@@ -169,217 +166,10 @@ func main() {
 
 	// /check is the flat per-user limiter path. Protected by INTERNAL_API_KEY so only
 	// trusted sidecars (or internal services) can consume quota on behalf of users.
-	mux.HandleFunc("/check", auth.RequireAPIKey(cfg.InternalAPIKey, func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		ctx := r.Context()
-		ctx, span := telemetry.StartSpan(ctx, "limiter.check",
-			attribute.String("limiter.handler", "check"),
-		)
-		defer span.End()
-
-		userID, err := identity.ResolveUserID(r, cfg.AllowQueryUserID)
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-			telemetry.SetHTTPStatus(span, http.StatusBadRequest)
-			return
-		}
-
-		if r.URL.Query().Get("idempotent_replay") == "true" {
-			metrics.RecordRequestDuration("check", time.Since(start).Seconds())
-			w.Header().Set("Content-Type", "application/json")
-			setRateLimitHeaders(w, rateLimitLimitHeader(cfg), cfg.Capacity)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"allowed":   true,
-				"remaining": cfg.Capacity,
-				"replay":    true,
-			})
-			span.SetAttributes(attribute.Bool("idempotent.replay", true))
-			return
-		}
-
-		if !checkRedisCircuit(ctx, w, span) {
-			elapsed := time.Since(start).Seconds()
-			metrics.RecordRequestDuration("check", elapsed)
-			metrics.RecordDependencyFailure("circuit_redis", "check", elapsed)
-			telemetry.SetHTTPStatus(span, http.StatusServiceUnavailable)
-			return
-		}
-
-		allowed, remaining, retryAfter, err := allowWithRetryAfter(ctx, limiterInstance, userID)
-		recordRedisCircuit(ctx, err, start)
-		if err != nil {
-			elapsed := time.Since(start).Seconds()
-			metrics.RecordRequestDuration("check", elapsed)
-			metrics.RecordDependencyFailure("redis", "check", elapsed)
-			telemetry.RecordError(span, err)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			json.NewEncoder(w).Encode(map[string]string{
-				"error": "Rate limiter unavailable",
-			})
-			recordAudit(ctx, auditStore, audit.RecordInput{
-				UserID: userID, Decision: audit.DecisionError,
-				Reason: "check: redis unavailable", Handler: "check",
-			})
-			return
-		}
-
-		metrics.RecordRequest("check", allowed)
-		metrics.RecordRequestDuration("check", time.Since(start).Seconds())
-		span.SetAttributes(
-			attribute.Bool("rate_limit.allowed", allowed),
-			attribute.Int("rate_limit.remaining", remaining),
-		)
-
-		w.Header().Set("Content-Type", "application/json")
-		setRateLimitHeaders(w, rateLimitLimitHeader(cfg), remaining)
-
-		if !allowed {
-			w.Header().Set("Retry-After", retryAfterHeader(cfg, retryAfter))
-			w.WriteHeader(http.StatusTooManyRequests)
-			json.NewEncoder(w).Encode(map[string]string{"error": "Too many requests"})
-			telemetry.SetHTTPStatus(span, http.StatusTooManyRequests)
-			recordAudit(ctx, auditStore, audit.RecordInput{
-				UserID: userID, Decision: audit.DecisionDenied,
-				Reason: audit.ReasonFor(false, "check"), Handler: "check", Remaining: remaining,
-			})
-			return
-		}
-		recordAudit(ctx, auditStore, audit.RecordInput{
-			UserID: userID, Decision: audit.DecisionAllowed,
-			Reason: audit.ReasonFor(true, "check"), Handler: "check", Remaining: remaining,
-		})
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"allowed":   true,
-			"remaining": remaining,
-		})
-	}))
+	mux.HandleFunc("/check", auth.RequireAPIKey(cfg.InternalAPIKey, checkHandler(cfg)))
 
 	if cfg.EnableHierarchical {
-		// Hierarchical check enforces four independent buckets in one Lua round-trip.
-		// A request must pass every level; remaining reflects the tightest constraint.
-		mux.HandleFunc("/check_hierarchical", auth.RequireAPIKey(cfg.InternalAPIKey, func(w http.ResponseWriter, r *http.Request) {
-			start := time.Now()
-			ctx := r.Context()
-			ctx, span := telemetry.StartSpan(ctx, "limiter.check_hierarchical",
-				attribute.String("limiter.handler", "hierarchical"),
-			)
-			defer span.End()
-
-			userID, err := identity.ResolveUserID(r, cfg.AllowQueryUserID)
-			if err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-				return
-			}
-			tenantID, err := identity.ResolveTenantID(r, cfg.AllowQueryUserID)
-			if err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-				return
-			}
-			endpoint := r.URL.Query().Get("endpoint")
-			if endpoint == "" {
-				endpoint = "default"
-			}
-
-			if r.URL.Query().Get("idempotent_replay") == "true" {
-				capacities, _ := effectiveHierarchicalLimits(r.Context(), cfg, overrideStore, tenantID, userID, endpoint)
-				limitHeader := effectiveHierarchicalLimitHeader(capacities)
-				remaining := capacities[0]
-				for _, cap := range capacities[1:] {
-					if cap < remaining {
-						remaining = cap
-					}
-				}
-				metrics.RecordRequest("hierarchical", true)
-				metrics.RecordRequestDuration("hierarchical", time.Since(start).Seconds())
-				w.Header().Set("Content-Type", "application/json")
-				setRateLimitHeaders(w, limitHeader, remaining)
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"allowed":   true,
-					"remaining": remaining,
-					"replay":    true,
-				})
-				return
-			}
-
-			if !checkRedisCircuit(ctx, w, span) {
-				elapsed := time.Since(start).Seconds()
-				metrics.RecordRequestDuration("hierarchical", elapsed)
-				metrics.RecordDependencyFailure("circuit_redis", "hierarchical", elapsed)
-				return
-			}
-
-			// Keys are namespaced so tenants and endpoints never share Redis state accidentally.
-			globalKey := "rate:global"
-			tenantKey := fmt.Sprintf("rate:tenant:%s", tenantID)
-			userKey := fmt.Sprintf("rate:user:%s", userID)
-			endpointKey := fmt.Sprintf("rate:endpoint:%s:%s", tenantID, endpoint)
-
-			capacities, refillRates := effectiveHierarchicalLimits(r.Context(), cfg, overrideStore, tenantID, userID, endpoint)
-			span.SetAttributes(
-				attribute.String("tenant.id", tenantID),
-				attribute.String("endpoint", endpoint),
-			)
-			allowed, remaining, err := hierarchicalLimiter.AllowWithParams(
-				ctx,
-				[]string{globalKey, tenantKey, userKey, endpointKey},
-				capacities,
-				refillRates,
-			)
-			recordRedisCircuit(ctx, err, start)
-			if err != nil {
-				elapsed := time.Since(start).Seconds()
-				metrics.RecordRequestDuration("hierarchical", elapsed)
-				metrics.RecordDependencyFailure("redis", "hierarchical", elapsed)
-				telemetry.RecordError(span, err)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				json.NewEncoder(w).Encode(map[string]string{
-					"error": "Hierarchical rate limiter unavailable",
-				})
-				recordAudit(ctx, auditStore, audit.RecordInput{
-					TenantID: tenantID, UserID: userID, Decision: audit.DecisionError,
-					Reason: "hierarchical: redis unavailable", Handler: "hierarchical",
-				})
-				return
-			}
-
-			metrics.RecordRequest("hierarchical", allowed)
-			metrics.RecordRequestDuration("hierarchical", time.Since(start).Seconds())
-			span.SetAttributes(
-				attribute.Bool("rate_limit.allowed", allowed),
-				attribute.Int("rate_limit.remaining", remaining),
-			)
-
-			w.Header().Set("Content-Type", "application/json")
-			setRateLimitHeaders(w, effectiveHierarchicalLimitHeader(capacities), remaining)
-
-			if !allowed {
-				w.Header().Set("Retry-After", retryAfterForHierarchical(cfg))
-				w.WriteHeader(http.StatusTooManyRequests)
-				json.NewEncoder(w).Encode(map[string]string{"error": "Too many requests (hierarchical limit)"})
-				recordAudit(ctx, auditStore, audit.RecordInput{
-					TenantID: tenantID, UserID: userID, Decision: audit.DecisionDenied,
-					Reason: audit.ReasonFor(false, "hierarchical"), Handler: "hierarchical", Remaining: remaining,
-				})
-				return
-			}
-			recordAudit(ctx, auditStore, audit.RecordInput{
-				TenantID: tenantID, UserID: userID, Decision: audit.DecisionAllowed,
-				Reason: audit.ReasonFor(true, "hierarchical"), Handler: "hierarchical", Remaining: remaining,
-			})
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"allowed":   true,
-				"remaining": remaining,
-				"message":   "Request allowed by all levels",
-			})
-		}))
+		mux.HandleFunc("/check_hierarchical", auth.RequireAPIKey(cfg.InternalAPIKey, hierarchicalCheckHandler(cfg)))
 	}
 
 	srv := &http.Server{

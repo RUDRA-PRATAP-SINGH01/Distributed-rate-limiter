@@ -47,7 +47,7 @@ func TestTokenBucket_TTLMatchesRefillHorizon(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := bucketTTLSeconds(tc.cap, tc.rate)
-			ttl := readTTL(t, rdb, "rate:"+uid)
+			ttl := readTTL(t, rdb, flatBucketKey(uid))
 			// miniredis TTL is remaining seconds; allow ±1s skew.
 			if math.Abs(float64(ttl)-float64(want)) > 1 {
 				t.Fatalf("TTL=%d want ~%d (cap=%d rate=%v); must not be hardcoded 3600", ttl, want, tc.cap, tc.rate)
@@ -67,7 +67,7 @@ func TestHierarchical_TTLPerLevel(t *testing.T) {
 		1000, 100, 10, 5,
 		10.0, 10.0, 1.0, 0.5, // TTLs: 100, 10, 10, 10
 	)
-	keys := []string{"rate:global", "rate:tenant:t", "rate:user:u", "rate:endpoint:t:e"}
+	keys := []string{"rate:global", "rate:tenant:t", "rate:user:t|u", "rate:endpoint:t|e"}
 	caps := []int{1000, 100, 10, 5}
 	rates := []float64{10.0, 10.0, 1.0, 0.5}
 

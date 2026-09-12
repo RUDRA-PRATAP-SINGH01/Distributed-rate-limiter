@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
+
+	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/identity"
 )
 
 func TestAdminAPI_CRUD(t *testing.T) {
@@ -122,5 +125,78 @@ func TestAdminAPI_MalformedInputs(t *testing.T) {
 				t.Errorf("expected HTTP 400 Bad Request, got %d", resp.StatusCode)
 			}
 		})
+	}
+}
+
+// TestAdminAPI_InvalidOverrideIDRejected: user and tenant override IDs follow
+// the same rules as the check handlers, so an ID no request could ever carry
+// cannot be written to Redis.
+func TestAdminAPI_InvalidOverrideIDRejected(t *testing.T) {
+	fixture, cleanup := newTestFixture(t, nil)
+	defer cleanup()
+
+	tests := []struct {
+		level, escapedID string
+	}{
+		{"user", "a%20b"},
+		{"user", "a%7Bb%7D"},
+		{"user", "a/b"},
+		{"user", "a%09b"},
+		{"user", strings.Repeat("a", identity.MaxIDLength+1)},
+		{"tenant", "t%7Bx%7D"},
+		{"tenant", "t%20x"},
+		{"tenant", "t%7Cx"}, // '|' ends the tenant in keys; user IDs may contain it
+	}
+	for _, tt := range tests {
+		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+			t.Run(tt.level+"/"+tt.escapedID+"/"+method, func(t *testing.T) {
+				req, _ := http.NewRequest(method, fixture.adminURL+"/admin/limits/"+tt.level+"/"+tt.escapedID, bytes.NewBufferString(`{"capacity":5}`))
+				req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("request failed: %v", err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusBadRequest {
+					t.Fatalf("expected 400, got %d", resp.StatusCode)
+				}
+				if keys := fixture.mr.Keys(); len(keys) != 0 {
+					t.Fatalf("invalid override id must not touch Redis, found keys %v", keys)
+				}
+
+				// Without a key the caller learns nothing about the ID rules.
+				unauth, _ := http.NewRequest(method, fixture.adminURL+"/admin/limits/"+tt.level+"/"+tt.escapedID, bytes.NewBufferString(`{"capacity":5}`))
+				resp2, err := http.DefaultClient.Do(unauth)
+				if err != nil {
+					t.Fatalf("request failed: %v", err)
+				}
+				resp2.Body.Close()
+				if resp2.StatusCode != http.StatusUnauthorized {
+					t.Fatalf("unauthenticated invalid id: expected 401, got %d", resp2.StatusCode)
+				}
+			})
+		}
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/bob@example.com", bytes.NewBufferString(`{"capacity":5}`))
+	req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || !fixture.mr.Exists("config:user:bob@example.com") {
+		t.Fatalf("email-style user override: status %d, keys %v", resp.StatusCode, fixture.mr.Keys())
+	}
+
+	req, _ = http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/auth0%7Cabc", bytes.NewBufferString(`{"capacity":5}`))
+	req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || !fixture.mr.Exists("config:user:auth0|abc") {
+		t.Fatalf("IdP-subject user override: status %d, keys %v", resp.StatusCode, fixture.mr.Keys())
 	}
 }
