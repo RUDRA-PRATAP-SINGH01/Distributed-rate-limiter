@@ -109,10 +109,11 @@ func (s *RedisStore) Claim(ctx context.Context, scope, key, requestHash string) 
 		headers := decodeHeaders(luautil.LuaString(values[2]))
 		body := []byte(luautil.LuaString(values[3]))
 		return &ClaimResponse{
-			Result:     ResultReplay,
-			HTTPStatus: status,
-			Headers:    headers,
-			Body:       body,
+			Result:      ResultReplay,
+			HTTPStatus:  status,
+			Headers:     headers,
+			Body:        body,
+			BodyOmitted: len(values) > 4 && luautil.LuaInt(values[4]) == 1,
 		}, nil
 	case 3:
 		metrics.RecordIdempotencyClaim("in_progress")
@@ -132,13 +133,15 @@ func (s *RedisStore) Claim(ctx context.Context, scope, key, requestHash string) 
 	}
 }
 
+// Complete stores the upstream response for replay. A body over MaxBodyBytes is
+// not stored, but the record still completes (status + headers, body omitted):
+// the upstream has already run, so the key must not become claimable again.
 func (s *RedisStore) Complete(ctx context.Context, req CompleteRequest) error {
-	if int64(len(req.Body)) > s.cfg.MaxBodyBytes {
-		return ErrBodyTooLarge
-	}
+	body, omitted := s.storableBody(req.Body, req.BodyOmitted)
 
 	ctx, span := telemetry.StartSpan(ctx, "idempotency.complete",
 		attribute.Int("http.status_code", req.HTTPStatus),
+		attribute.Bool("idempotency.body_omitted", omitted),
 	)
 	defer span.End()
 
@@ -147,11 +150,12 @@ func (s *RedisStore) Complete(ctx context.Context, req CompleteRequest) error {
 		evalKeys(req.Scope, req.Key),
 		req.HTTPStatus,
 		encodeHeaders(req.Headers),
-		string(req.Body),
+		string(body),
 		s.cfg.CompletedTTL,
 		NowMillis(),
 		s.cfg.InlineThreshold,
 		req.FenceToken,
+		luaFlag(omitted),
 	).Result()
 	metrics.RecordIdempotencyRedisDuration(time.Since(start).Seconds())
 
@@ -170,13 +174,14 @@ func (s *RedisStore) Complete(ctx context.Context, req CompleteRequest) error {
 	return nil
 }
 
+// Fail marks the record failed (replayed until LockTTL, then claimable). A body
+// over MaxBodyBytes is omitted as in Complete.
 func (s *RedisStore) Fail(ctx context.Context, req FailRequest) error {
-	if int64(len(req.Body)) > s.cfg.MaxBodyBytes {
-		return ErrBodyTooLarge
-	}
+	body, omitted := s.storableBody(req.Body, req.BodyOmitted)
 
 	ctx, span := telemetry.StartSpan(ctx, "idempotency.fail",
 		attribute.Int("http.status_code", req.HTTPStatus),
+		attribute.Bool("idempotency.body_omitted", omitted),
 	)
 	defer span.End()
 
@@ -185,10 +190,11 @@ func (s *RedisStore) Fail(ctx context.Context, req FailRequest) error {
 		[]string{metaKey(req.Scope, req.Key)},
 		req.HTTPStatus,
 		encodeHeaders(req.Headers),
-		string(req.Body),
+		string(body),
 		s.cfg.LockTTL,
 		NowMillis(),
 		req.FenceToken,
+		luaFlag(omitted),
 	).Result()
 	metrics.RecordIdempotencyRedisDuration(time.Since(start).Seconds())
 
@@ -205,6 +211,22 @@ func (s *RedisStore) Fail(ctx context.Context, req FailRequest) error {
 
 	metrics.RecordIdempotencyClaim("failed")
 	return nil
+}
+
+// storableBody returns the body to persist and whether it is omitted, either
+// because the caller already dropped it or because it exceeds MaxBodyBytes.
+func (s *RedisStore) storableBody(body []byte, omitted bool) ([]byte, bool) {
+	if omitted || int64(len(body)) > s.cfg.MaxBodyBytes {
+		return nil, true
+	}
+	return body, false
+}
+
+func luaFlag(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
 }
 
 // ReadBody reads and restores the request body for fingerprinting and proxying.

@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+// BodyOmittedHeader is set to "true" on a replay whose original body exceeded
+// MaxBodyBytes and was not stored: status and headers are the original ones,
+// the body is empty.
+const BodyOmittedHeader = "X-Idempotency-Body-Omitted"
+
 // Whitelisted response headers replayed to clients (lowercase keys).
 var replayHeaderAllowlist = map[string]struct{}{
 	"content-type":     {},
@@ -62,6 +67,9 @@ func WriteClaimResponse(w http.ResponseWriter, claim *ClaimResponse) {
 	case ResultReplay:
 		w.Header().Set("X-Idempotency-Status", "replayed")
 		ApplyReplayHeaders(w, claim.Headers)
+		if claim.BodyOmitted {
+			w.Header().Set(BodyOmittedHeader, "true")
+		}
 		w.WriteHeader(claim.HTTPStatus)
 		if len(claim.Body) > 0 {
 			_, _ = w.Write(claim.Body)

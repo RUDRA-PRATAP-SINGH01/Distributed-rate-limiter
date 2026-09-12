@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -254,5 +255,75 @@ func TestSidecar_CB_LocalRejectDoesNotRecordSuccess(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("blocked probe hung")
+	}
+}
+
+// Clients that disconnect while their half-open probe is inside the limiter
+// must not burn the probe slots: the limiter call is detached from client
+// cancellation, so each probe's outcome is recorded and the circuit closes.
+func TestSidecar_CB_CancelledHalfOpenProbesStillRecorded(t *testing.T) {
+	fixture, cleanup := newTestFixture(t, false, 100*time.Millisecond, false)
+	defer cleanup()
+	ctx := context.Background()
+
+	send := func(reqCtx context.Context, user string) int {
+		req := httptest.NewRequest(http.MethodGet, "/api/data", nil).WithContext(reqCtx)
+		req.Header.Set(identity.UserIDHeader, user)
+		rr := httptest.NewRecorder()
+		fixture.sidecar.ServeHTTP(rr, req)
+		return rr.Code
+	}
+
+	// Trip the breaker, then wait out the open cooldown.
+	fixture.limiterHandler.mu.Lock()
+	fixture.limiterHandler.statusCode = http.StatusInternalServerError
+	fixture.limiterHandler.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		send(ctx, "user-cb-trip")
+	}
+	if state, _ := fixture.sidecar.limiterCircuit.GetState(ctx, circuitbreaker.TargetCentralLimiter); state.State != circuitbreaker.StateOpen {
+		t.Fatalf("expected open breaker, got %s", state.State)
+	}
+	time.Sleep(65 * time.Millisecond)
+
+	// Healthy limiter, but every half-open probe's client goes away mid-call.
+	blocker := make(chan struct{})
+	fixture.limiterHandler.mu.Lock()
+	fixture.limiterHandler.statusCode = http.StatusOK
+	fixture.limiterHandler.allowed = true
+	fixture.limiterHandler.callCount = 0
+	fixture.limiterHandler.blockChan = blocker
+	fixture.limiterHandler.mu.Unlock()
+
+	probes := int(fixture.sidecar.limiterCircuit.Config().HalfOpenMaxProbes)
+	probeCtx, cancel := context.WithCancel(ctx)
+	done := make(chan int, probes)
+	for i := 0; i < probes; i++ {
+		go func(i int) { done <- send(probeCtx, fmt.Sprintf("user-cb-probe-%d", i)) }(i)
+	}
+	for deadline := time.Now().Add(5 * time.Second); limiterCalls(fixture) < probes; {
+		if time.Now().After(deadline) {
+			t.Fatalf("limiter calls = %d, want %d probes in flight", limiterCalls(fixture), probes)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	fixture.limiterHandler.mu.Lock()
+	fixture.limiterHandler.blockChan = nil
+	fixture.limiterHandler.mu.Unlock()
+	close(blocker)
+	for i := 0; i < probes; i++ {
+		<-done
+	}
+
+	state, err := fixture.sidecar.limiterCircuit.GetState(ctx, circuitbreaker.TargetCentralLimiter)
+	if err != nil {
+		t.Fatalf("GetState: %v", err)
+	}
+	if state.State != circuitbreaker.StateClosed {
+		t.Fatalf("cancelled probes left the breaker %s, want closed", state.State)
+	}
+	if code := send(ctx, "user-cb-after"); code != http.StatusOK {
+		t.Fatalf("request after recovery got %d, want 200", code)
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -9,250 +10,229 @@ import (
 	"time"
 
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/identity"
+	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/limiter"
+	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/redistest"
 )
 
-// Test Suite 10: Singleflight collapse
-func TestSidecar_SingleflightCollapse(t *testing.T) {
-	fixture, cleanup := newTestFixture(t, false, 100*time.Millisecond, false)
-	defer cleanup()
+// tokenLimiter is a /check double holding a fixed number of tokens. It spends
+// a token on arrival and then waits for release, so concurrent requests are
+// all in flight at once.
+type tokenLimiter struct {
+	tokens  atomic.Int64
+	calls   atomic.Int64
+	release chan struct{}
+}
 
-	const numRequests = 100
-	barrier := make(chan struct{})
-	blockChan := make(chan struct{})
-	fixture.limiterHandler.blockChan = blockChan
+func (l *tokenLimiter) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	l.calls.Add(1)
+	allowed := l.tokens.Add(-1) >= 0
+	<-l.release
+	w.Header().Set("X-RateLimit-Limit", "10")
+	if !allowed {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"allowed":false}`))
+		return
+	}
+	_, _ = w.Write([]byte(`{"allowed":true}`))
+}
 
+func limiterCalls(f *testFixture) int {
+	f.limiterHandler.mu.Lock()
+	defer f.limiterHandler.mu.Unlock()
+	return f.limiterHandler.callCount
+}
+
+func upstreamCalls(f *testFixture) int {
+	f.upstreamHandler.mu.Lock()
+	defer f.upstreamHandler.mu.Unlock()
+	return f.upstreamHandler.callCount
+}
+
+type burstResult struct{ allowed, denied, other int64 }
+
+// burst fires n concurrent requests per user at the sidecar and tallies statuses.
+func burst(t *testing.T, s *Sidecar, n int, users ...string) burstResult {
+	t.Helper()
 	var (
-		allowed atomic.Int64
-		denied  atomic.Int64
-		errs    atomic.Int64
-		wg      sync.WaitGroup
+		allowed, denied, other atomic.Int64
+		wg                     sync.WaitGroup
 	)
-
-	// Make concurrent requests
-	for i := 0; i < numRequests; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-barrier
-
-			req := httptest.NewRequest(http.MethodGet, "/api/data", nil)
-			req.Header.Set(identity.UserIDHeader, "user-singleflight")
-			rr := httptest.NewRecorder()
-			fixture.sidecar.ServeHTTP(rr, req)
-
-			resp := rr.Result()
-			defer resp.Body.Close()
-
-			if resp.StatusCode == http.StatusOK {
-				allowed.Add(1)
-			} else if resp.StatusCode == http.StatusTooManyRequests {
-				denied.Add(1)
-			} else {
-				errs.Add(1)
-			}
-		}()
+	start := make(chan struct{})
+	for _, user := range users {
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				req := httptest.NewRequest(http.MethodGet, "/api/data", nil)
+				req.Header.Set(identity.UserIDHeader, user)
+				rr := httptest.NewRecorder()
+				s.ServeHTTP(rr, req)
+				switch rr.Code {
+				case http.StatusOK:
+					allowed.Add(1)
+				case http.StatusTooManyRequests:
+					denied.Add(1)
+				default:
+					other.Add(1)
+				}
+			}()
+		}
 	}
-
-	// Release the clients
-	close(barrier)
-	time.Sleep(10 * time.Millisecond)
-
-	// Release the limiter block
-	close(blockChan)
+	close(start)
 	wg.Wait()
+	return burstResult{allowed.Load(), denied.Load(), other.Load()}
+}
 
-	gotAllowed := allowed.Load()
-	gotDenied := denied.Load()
-	gotErrs := errs.Load()
+// C-04: concurrent requests for one user must never share a limiter result.
+// With K tokens left, exactly K of 100 simultaneous requests reach upstream.
+func TestSidecar_ConcurrentRequestsEachSpendAToken(t *testing.T) {
+	const n = 100
+	for _, k := range []int64{0, 1, 5, 50, 100} {
+		t.Run(fmt.Sprintf("tokens=%d", k), func(t *testing.T) {
+			// 1ns TTL: a cached denial is already expired, so every request reaches the limiter.
+			fixture, cleanup := newTestFixture(t, false, time.Nanosecond, false)
+			defer cleanup()
+			fixture.sidecar.SetLimiterCircuit(nil)
 
-	if gotErrs != 0 {
-		t.Errorf("expected 0 errors, got %d", gotErrs)
-	}
-	if gotAllowed+gotDenied != int64(numRequests) {
-		t.Errorf("expected allowed + denied == total (%d), got %d + %d = %d",
-			numRequests, gotAllowed, gotDenied, gotAllowed+gotDenied)
-	}
+			lim := &tokenLimiter{release: make(chan struct{})}
+			lim.tokens.Store(k)
+			limSrv := httptest.NewServer(lim)
+			defer limSrv.Close()
+			fixture.sidecar.limiterURL = limSrv.URL
 
-	// Singleflight collapse guarantee: exactly 1 limiter call should be performed
-	if fixture.limiterHandler.callCount != 1 {
-		t.Errorf("expected exactly 1 rate limiter call, got %d", fixture.limiterHandler.callCount)
+			go func() {
+				// Hold responses until the burst is in flight; requests arriving later pass straight through.
+				time.Sleep(50 * time.Millisecond)
+				close(lim.release)
+			}()
+			got := burst(t, fixture.sidecar, n, "user-burst")
+
+			if got.other != 0 {
+				t.Fatalf("unexpected non-200/429 responses: %d", got.other)
+			}
+			if got.allowed != k || got.denied != n-k {
+				t.Fatalf("allowed=%d denied=%d, want allowed=%d denied=%d", got.allowed, got.denied, k, n-k)
+			}
+			if calls := lim.calls.Load(); calls != n {
+				t.Fatalf("limiter calls = %d, want %d (one per request)", calls, n)
+			}
+			if upstream := upstreamCalls(fixture); int64(upstream) != k {
+				t.Fatalf("upstream calls = %d, want %d", upstream, k)
+			}
+		})
 	}
 }
 
-// Test Suite 11: Concurrent denial-cache miss
-func TestSidecar_ConcurrentDenialCacheMiss(t *testing.T) {
+// Same property end to end: the sidecar in front of the Redis Lua token bucket.
+func TestSidecar_ConcurrentBurstAgainstRedisTokenBucket(t *testing.T) {
+	const (
+		n        = 100
+		capacity = 5
+	)
 	fixture, cleanup := newTestFixture(t, false, 100*time.Millisecond, false)
 	defer cleanup()
+	fixture.sidecar.SetLimiterCircuit(nil)
 
-	// Configure limiter to deny
+	// 0.1 tokens/s refills well under one token during the test, so capacity is all
+	// there is. Slower rates store sub-1e-4 refills like "3e-06", which the miniredis
+	// Lua engine (gopher-lua) cannot tonumber(), so it resets the bucket. Real Redis is fine.
+	bucket := limiter.NewRedisAtomicTokenBucket(redistest.Start(t).Client(t), capacity, 0.1)
+	limSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ok, remaining, err := bucket.Allow(r.Context(), r.Header.Get(identity.UserIDHeader))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("X-RateLimit-Limit", fmt.Sprint(capacity))
+		w.Header().Set("X-RateLimit-Remaining", fmt.Sprint(remaining))
+		if !ok {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"allowed":false}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"allowed":true}`))
+	}))
+	defer limSrv.Close()
+	fixture.sidecar.limiterURL = limSrv.URL
+
+	got := burst(t, fixture.sidecar, n, "user-redis-burst")
+
+	if got.other != 0 {
+		t.Fatalf("unexpected non-200/429 responses: %d", got.other)
+	}
+	if got.allowed != capacity || got.denied != n-capacity {
+		t.Fatalf("allowed=%d denied=%d, want allowed=%d denied=%d", got.allowed, got.denied, capacity, n-capacity)
+	}
+}
+
+// Concurrent misses for a denied user all get 429, none reach upstream, and the
+// denial is cached exactly once.
+func TestSidecar_ConcurrentDenialCacheMiss(t *testing.T) {
+	fixture, cleanup := newTestFixture(t, false, time.Hour, false)
+	defer cleanup()
+
 	fixture.limiterHandler.allowed = false
 	fixture.limiterHandler.limit = 5
 	fixture.limiterHandler.remaining = 0
-
-	// Set up blocking channel
-	barrier := make(chan struct{})
 	blockChan := make(chan struct{})
 	fixture.limiterHandler.blockChan = blockChan
 
-	const numRequests = 50
-	var (
-		allowed atomic.Int64
-		denied  atomic.Int64
-		errs    atomic.Int64
-		wg      sync.WaitGroup
-	)
+	const n = 50
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		close(blockChan)
+	}()
+	got := burst(t, fixture.sidecar, n, "user-denied-burst")
 
-	var upstreamCalled int64
-	fixture.upstreamSrv.Close()
-	fixture.upstreamSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt64(&upstreamCalled, 1)
-	}))
-	fixture.sidecar.upstreamURL = fixture.upstreamSrv.URL
-
-	for i := 0; i < numRequests; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-barrier
-
-			req := httptest.NewRequest(http.MethodGet, "/api/data", nil)
-			req.Header.Set(identity.UserIDHeader, "user-denied-sf")
-			rr := httptest.NewRecorder()
-			fixture.sidecar.ServeHTTP(rr, req)
-
-			resp := rr.Result()
-			defer resp.Body.Close()
-
-			if resp.StatusCode == http.StatusOK {
-				allowed.Add(1)
-			} else if resp.StatusCode == http.StatusTooManyRequests {
-				denied.Add(1)
-			} else {
-				errs.Add(1)
-			}
-		}()
+	if got.other != 0 || got.allowed != 0 || got.denied != n {
+		t.Fatalf("allowed=%d denied=%d other=%d, want all %d denied", got.allowed, got.denied, got.other, n)
+	}
+	calls := limiterCalls(fixture)
+	if calls < 1 || calls > n {
+		t.Fatalf("limiter calls = %d, want 1..%d", calls, n)
+	}
+	if upstream := upstreamCalls(fixture); upstream != 0 {
+		t.Fatalf("upstream should not be called, got %d", upstream)
+	}
+	if size := fixture.sidecar.cacheSize.Load(); size != 1 {
+		t.Fatalf("cacheSize = %d, want 1 (one key, however many concurrent stores)", size)
 	}
 
-	close(barrier)
-	time.Sleep(10 * time.Millisecond)
-
-	close(blockChan)
-	wg.Wait()
-
-	gotAllowed := allowed.Load()
-	gotDenied := denied.Load()
-	gotErrs := errs.Load()
-
-	if gotErrs != 0 {
-		t.Errorf("expected 0 errors, got %d", gotErrs)
+	// The cached denial now answers without a limiter call.
+	req := httptest.NewRequest(http.MethodGet, "/api/data", nil)
+	req.Header.Set(identity.UserIDHeader, "user-denied-burst")
+	rr := httptest.NewRecorder()
+	fixture.sidecar.ServeHTTP(rr, req)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected cached 429, got %d", rr.Code)
 	}
-	if gotAllowed != 0 {
-		t.Errorf("expected 0 allowed, got %d", gotAllowed)
-	}
-	if gotDenied != int64(numRequests) {
-		t.Errorf("expected %d denied requests, got %d", numRequests, gotDenied)
-	}
-
-	// Verify collapse
-	if fixture.limiterHandler.callCount != 1 {
-		t.Errorf("expected exactly 1 rate limiter call, got %d", fixture.limiterHandler.callCount)
-	}
-	if upstreamCalled != 0 {
-		t.Errorf("upstream should not be called, got count %d", upstreamCalled)
+	if after := limiterCalls(fixture); after != calls {
+		t.Fatalf("limiter calls went %d -> %d; cached denial should answer", calls, after)
 	}
 }
 
-// Test Suite 10b: Singleflight key isolation
-func TestSidecar_SingleflightKeyIsolation(t *testing.T) {
+// Concurrent requests from different users each make their own limiter call.
+func TestSidecar_ConcurrentUsersEachCallLimiter(t *testing.T) {
 	fixture, cleanup := newTestFixture(t, false, 100*time.Millisecond, false)
 	defer cleanup()
+	fixture.sidecar.SetLimiterCircuit(nil)
 
-	const numPerKey = 100
-	barrier := make(chan struct{})
 	blockChan := make(chan struct{})
 	fixture.limiterHandler.blockChan = blockChan
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		close(blockChan)
+	}()
 
-	var (
-		allowed atomic.Int64
-		denied  atomic.Int64
-		errs    atomic.Int64
-		wg      sync.WaitGroup
-	)
+	const n = 100
+	got := burst(t, fixture.sidecar, n, "user-A", "user-B")
 
-	// Make 100 concurrent requests for Key A ("user-A")
-	for i := 0; i < numPerKey; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-barrier
-
-			req := httptest.NewRequest(http.MethodGet, "/api/data", nil)
-			req.Header.Set(identity.UserIDHeader, "user-A")
-			rr := httptest.NewRecorder()
-			fixture.sidecar.ServeHTTP(rr, req)
-
-			resp := rr.Result()
-			defer resp.Body.Close()
-
-			if resp.StatusCode == http.StatusOK {
-				allowed.Add(1)
-			} else if resp.StatusCode == http.StatusTooManyRequests {
-				denied.Add(1)
-			} else {
-				errs.Add(1)
-			}
-		}()
+	if got.other != 0 || got.allowed != 2*n {
+		t.Fatalf("allowed=%d denied=%d other=%d, want %d allowed", got.allowed, got.denied, got.other, 2*n)
 	}
-
-	// Make 100 concurrent requests for Key B ("user-B")
-	for i := 0; i < numPerKey; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-barrier
-
-			req := httptest.NewRequest(http.MethodGet, "/api/data", nil)
-			req.Header.Set(identity.UserIDHeader, "user-B")
-			rr := httptest.NewRecorder()
-			fixture.sidecar.ServeHTTP(rr, req)
-
-			resp := rr.Result()
-			defer resp.Body.Close()
-
-			if resp.StatusCode == http.StatusOK {
-				allowed.Add(1)
-			} else if resp.StatusCode == http.StatusTooManyRequests {
-				denied.Add(1)
-			} else {
-				errs.Add(1)
-			}
-		}()
-	}
-
-	// Release the clients simultaneously
-	close(barrier)
-	time.Sleep(10 * time.Millisecond)
-
-	// Release the limiter block
-	close(blockChan)
-	wg.Wait()
-
-	gotAllowed := allowed.Load()
-	gotDenied := denied.Load()
-	gotErrs := errs.Load()
-
-	if gotErrs != 0 {
-		t.Errorf("expected 0 errors, got %d", gotErrs)
-	}
-	if gotAllowed+gotDenied != 2*numPerKey {
-		t.Errorf("expected all 200 requests complete, got %d", gotAllowed+gotDenied)
-	}
-	if gotAllowed != 2*numPerKey {
-		t.Errorf("expected 200 allowed requests, got %d", gotAllowed)
-	}
-
-	// Assert exactly 2 limiter calls (1 for user-A, 1 for user-B)
-	if fixture.limiterHandler.callCount != 2 {
-		t.Errorf("expected exactly 2 rate limiter calls (1 per key), got %d", fixture.limiterHandler.callCount)
+	if calls := limiterCalls(fixture); calls != 2*n {
+		t.Fatalf("limiter calls = %d, want %d (one per request)", calls, 2*n)
 	}
 }

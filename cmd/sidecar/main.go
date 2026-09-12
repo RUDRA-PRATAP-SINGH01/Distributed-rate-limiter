@@ -5,7 +5,9 @@
 //	Client -> Sidecar -> [central limiter + Redis] -> upstream backend
 //
 // Denials can be cached briefly to protect Redis under abuse; allowances always re-check
-// so token counts stay accurate. singleflight collapses concurrent misses for the same key.
+// so token counts stay accurate. Every request the denial cache does not answer makes its
+// own limiter call: sharing one result across concurrent requests would let N requests
+// through on a single token (C-04).
 package main
 
 import (
@@ -40,7 +42,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/attribute"
-	"golang.org/x/sync/singleflight"
 )
 
 type CacheEntry struct {
@@ -67,10 +68,9 @@ type Sidecar struct {
 	metricsAPIKey    string
 	allowQueryUserID bool
 	allowedPaths     []string
-	cache            sync.Map
-	cacheSize        atomic.Int64
-	maxCacheSize     int64 // 0 → defaultDenialCacheCap; tests may lower it
-	limitFlight      singleflight.Group
+	cache            sync.Map     // cacheKey → CacheEntry; denials only
+	cacheSize        atomic.Int64 // keys in cache; changed only by storeDenial and evictCacheEntry
+	maxCacheSize     int64        // 0 → defaultDenialCacheCap; tests may lower it
 	ttl              time.Duration
 	failOpen         bool
 	defaultLimit     int
@@ -122,24 +122,46 @@ func (s *Sidecar) denialCacheCap() int64 {
 	return defaultDenialCacheCap
 }
 
+// storeDenial inserts or refreshes a cached denial. cacheSize counts keys, not
+// writes: a slot is reserved before inserting so the cap holds under
+// concurrency, and handed back when another goroutine inserted the key first.
 func (s *Sidecar) storeDenial(key string, entry CacheEntry) {
-	if _, exists := s.cache.Load(key); exists {
-		s.cache.Store(key, entry)
-		return
+	for {
+		if old, ok := s.cache.Load(key); ok {
+			if s.cache.CompareAndSwap(key, old, entry) {
+				return
+			}
+			continue // evicted or refreshed concurrently; look again
+		}
+		if s.cacheSize.Add(1) > s.denialCacheCap() {
+			s.cacheSize.Add(-1)
+			return
+		}
+		if _, loaded := s.cache.LoadOrStore(key, entry); !loaded {
+			return
+		}
+		s.cacheSize.Add(-1)
 	}
-	if s.cacheSize.Load() >= s.denialCacheCap() {
-		return
-	}
-	s.cache.Store(key, entry)
-	s.cacheSize.Add(1)
 }
 
-func (s *Sidecar) deleteCacheEntry(key any) {
-	if _, loaded := s.cache.LoadAndDelete(key); loaded {
-		if n := s.cacheSize.Add(-1); n < 0 {
-			s.cacheSize.Store(0)
-		}
+// evictCacheEntry is the only removal path. It deletes key only while it still
+// holds value, so a goroutine that saw an expired entry cannot drop a fresh
+// denial stored meanwhile, and it decrements only for a key it actually
+// removed — every decrement pairs with one insert, so cacheSize never goes
+// negative.
+func (s *Sidecar) evictCacheEntry(key, value any) {
+	if s.cache.CompareAndDelete(key, value) {
+		s.cacheSize.Add(-1)
 	}
+}
+
+func (s *Sidecar) sweepExpiredDenials(now time.Time) {
+	s.cache.Range(func(key, value any) bool {
+		if now.After(value.(CacheEntry).ExpiresAt) {
+			s.evictCacheEntry(key, value)
+		}
+		return true
+	})
 }
 
 func (s *Sidecar) StartCacheSweeper(ctx context.Context, interval time.Duration) {
@@ -151,25 +173,8 @@ func (s *Sidecar) StartCacheSweeper(ctx context.Context, interval time.Duration)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ticker.C:
-				now := time.Now()
-				count := int64(0)
-				var excessKeys []any
-				s.cache.Range(func(key, value interface{}) bool {
-					entry, ok := value.(CacheEntry)
-					if !ok || now.After(entry.ExpiresAt) {
-						s.deleteCacheEntry(key)
-						return true
-					}
-					count++
-					if count > s.denialCacheCap() {
-						excessKeys = append(excessKeys, key)
-					}
-					return true
-				})
-				for _, k := range excessKeys {
-					s.deleteCacheEntry(k)
-				}
+			case now := <-ticker.C:
+				s.sweepExpiredDenials(now)
 			case <-ctx.Done():
 				return
 			}
@@ -337,7 +342,8 @@ func (s *Sidecar) serveIdempotent(w http.ResponseWriter, r *http.Request, userID
 		return
 	}
 
-	result, err := s.checkRateLimit(ctx, r, userID, false)
+	// Detached from client cancellation for the same reason as in serveNormal.
+	result, err := s.checkRateLimit(context.WithoutCancel(ctx), r, userID)
 	if err != nil {
 		metrics.RecordDependencyFailure("central_limiter", "sidecar_idempotent", time.Since(start).Seconds())
 		logging.Error(ctx, "rate limit check failed",
@@ -349,17 +355,15 @@ func (s *Sidecar) serveIdempotent(w http.ResponseWriter, r *http.Request, userID
 			s.forwardIdempotent(w, r, scope, idemKey, claim.FenceToken, body)
 			return
 		}
-		_ = s.failIdempotent(r.Context(), scope, idemKey, claim.FenceToken, http.StatusServiceUnavailable,
-			map[string]string{"Content-Type": "application/json"},
-			[]byte(`{"error":"Rate limiter unavailable"}`))
+		s.failIdempotent(r.Context(), scope, idemKey, claim.FenceToken,
+			jsonFailure(http.StatusServiceUnavailable, `{"error":"Rate limiter unavailable"}`))
 		http.Error(w, "Rate limiter unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
 	if !result.allowed {
-		_ = s.failIdempotent(r.Context(), scope, idemKey, claim.FenceToken, http.StatusTooManyRequests,
-			map[string]string{"Content-Type": "application/json"},
-			[]byte(`{"error":"Too many requests"}`))
+		s.failIdempotent(r.Context(), scope, idemKey, claim.FenceToken,
+			jsonFailure(http.StatusTooManyRequests, `{"error":"Too many requests"}`))
 		s.writeDenial(w, result.limit, result.remaining, result.retryAfter)
 		return
 	}
@@ -376,7 +380,22 @@ func (s *Sidecar) forwardIdempotent(w http.ResponseWriter, r *http.Request, scop
 	defer span.End()
 	r = r.WithContext(ctx)
 
-	capturer := idempotency.NewResponseCapturer(w)
+	capturer := idempotency.NewResponseCapturer(w, s.idempotencyCfg.MaxBodyBytes)
+	defer func() {
+		// httputil.ReverseProxy panics with http.ErrAbortHandler when the copy
+		// to the client or from the upstream fails mid-body. The upstream has
+		// already answered, so store its status (body omitted) before
+		// re-panicking; otherwise the key stays processing and a retry after
+		// LockTTL would run the upstream again.
+		p := recover()
+		if p == nil {
+			return
+		}
+		if captured, ok := capturer.Interrupted(); ok {
+			s.persistCaptured(r.Context(), scope, idemKey, fenceToken, captured)
+		}
+		panic(p)
+	}()
 	if s.router != nil {
 		if err := s.router.Forward(r.Context(), capturer, r, body); err != nil {
 			logging.Error(r.Context(), "routing forward failed",
@@ -384,9 +403,8 @@ func (s *Sidecar) forwardIdempotent(w http.ResponseWriter, r *http.Request, scop
 				"operation", "upstream_proxy",
 				"error", err,
 			)
-			_ = s.failIdempotent(r.Context(), scope, idemKey, fenceToken, http.StatusServiceUnavailable,
-				map[string]string{"Content-Type": "application/json"},
-				[]byte(`{"error":"all gateways unavailable"}`))
+			s.failIdempotent(r.Context(), scope, idemKey, fenceToken,
+				jsonFailure(http.StatusServiceUnavailable, `{"error":"all gateways unavailable"}`))
 			http.Error(w, "all gateways unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -395,34 +413,98 @@ func (s *Sidecar) forwardIdempotent(w http.ResponseWriter, r *http.Request, scop
 		r.Host = target.Host
 		s.proxy.ServeHTTP(capturer, r)
 	}
-	captured := capturer.Commit()
+	s.persistCaptured(r.Context(), scope, idemKey, fenceToken, capturer.Commit())
+}
+
+// persistCaptured stores an upstream response as completed or failed by status.
+func (s *Sidecar) persistCaptured(ctx context.Context, scope, idemKey, fenceToken string, captured idempotency.CapturedResponse) {
 	if idempotency.PersistAsComplete(captured.StatusCode) {
-		_ = s.completeIdempotent(r.Context(), scope, idemKey, fenceToken, captured.StatusCode, captured.Headers, captured.Body)
+		s.completeIdempotent(ctx, scope, idemKey, fenceToken, captured)
 		return
 	}
-	_ = s.failIdempotent(r.Context(), scope, idemKey, fenceToken, captured.StatusCode, captured.Headers, captured.Body)
+	s.failIdempotent(ctx, scope, idemKey, fenceToken, captured)
 }
 
-func (s *Sidecar) completeIdempotent(ctx context.Context, scope, key, fenceToken string, status int, headers map[string]string, body []byte) error {
-	return s.idempotency.Complete(ctx, idempotency.CompleteRequest{
-		Scope:      scope,
-		Key:        key,
-		FenceToken: fenceToken,
-		HTTPStatus: status,
-		Headers:    headers,
-		Body:       body,
+// Bounds for persisting an idempotency outcome. The handler waits for this
+// before the response finishes, so the whole retry loop shares one budget.
+const (
+	idemPersistAttempts = 3
+	idemPersistBackoff  = 20 * time.Millisecond // doubles per attempt
+	idemPersistBudget   = time.Second
+)
+
+func jsonFailure(status int, body string) idempotency.CapturedResponse {
+	return idempotency.CapturedResponse{
+		StatusCode: status,
+		Headers:    map[string]string{"Content-Type": "application/json"},
+		Body:       []byte(body),
+	}
+}
+
+func (s *Sidecar) completeIdempotent(ctx context.Context, scope, key, fenceToken string, resp idempotency.CapturedResponse) {
+	s.persistIdempotent(ctx, "complete", scope, func(ctx context.Context) error {
+		return s.idempotency.Complete(ctx, idempotency.CompleteRequest{
+			Scope:       scope,
+			Key:         key,
+			FenceToken:  fenceToken,
+			HTTPStatus:  resp.StatusCode,
+			Headers:     resp.Headers,
+			Body:        resp.Body,
+			BodyOmitted: resp.BodyOmitted,
+		})
 	})
 }
 
-func (s *Sidecar) failIdempotent(ctx context.Context, scope, key, fenceToken string, status int, headers map[string]string, body []byte) error {
-	return s.idempotency.Fail(ctx, idempotency.FailRequest{
-		Scope:      scope,
-		Key:        key,
-		FenceToken: fenceToken,
-		HTTPStatus: status,
-		Headers:    headers,
-		Body:       body,
+func (s *Sidecar) failIdempotent(ctx context.Context, scope, key, fenceToken string, resp idempotency.CapturedResponse) {
+	s.persistIdempotent(ctx, "fail", scope, func(ctx context.Context) error {
+		return s.idempotency.Fail(ctx, idempotency.FailRequest{
+			Scope:       scope,
+			Key:         key,
+			FenceToken:  fenceToken,
+			HTTPStatus:  resp.StatusCode,
+			Headers:     resp.Headers,
+			Body:        resp.Body,
+			BodyOmitted: resp.BodyOmitted,
+		})
 	})
+}
+
+// persistIdempotent runs a Complete or Fail write. An unpersisted Complete
+// leaves the key "processing", and once LockTTL expires a retry would run the
+// upstream again, so store errors are retried a few times on a context that
+// ignores client cancellation. A stale fence is final (another owner holds the
+// lease). Anything left unpersisted is logged and counted.
+func (s *Sidecar) persistIdempotent(ctx context.Context, op, scope string, write func(context.Context) error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), idemPersistBudget)
+	defer cancel()
+
+	var err error
+	backoff := idemPersistBackoff
+retry:
+	for attempt := 1; ; attempt++ {
+		err = write(ctx)
+		if err == nil || !errors.Is(err, idempotency.ErrStoreUnavailable) || attempt == idemPersistAttempts {
+			break
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+			backoff *= 2
+		case <-ctx.Done():
+			timer.Stop()
+			break retry
+		}
+	}
+	if err == nil {
+		return
+	}
+	metrics.RecordIdempotencyPersistFailure(op)
+	logging.Error(ctx, "idempotency persist failed",
+		"component", "sidecar",
+		"operation", "idempotency_"+op,
+		"scope", scope,
+		"error", err,
+	)
 }
 
 func (s *Sidecar) serveNormal(w http.ResponseWriter, r *http.Request, userID string) {
@@ -460,7 +542,7 @@ func (s *Sidecar) serveNormal(w http.ResponseWriter, r *http.Request, userID str
 				"operation", "cache",
 			)
 		} else {
-			s.cache.Delete(cacheKey)
+			s.evictCacheEntry(cacheKey, val)
 		}
 	} else {
 		logging.Debug(ctx, "cache miss",
@@ -471,18 +553,10 @@ func (s *Sidecar) serveNormal(w http.ResponseWriter, r *http.Request, userID str
 
 	metrics.RecordCacheMiss()
 
-	// singleflight: 100 concurrent requests for the same user share one limiter round-trip.
-	// Detach context cancellation from leader so client disconnects do not fail concurrent waiters (H-12).
-	flightTimeout := s.httpClient.Timeout
-	if flightTimeout <= 0 {
-		flightTimeout = 1500 * time.Millisecond
-	}
-	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flightTimeout)
-	defer cancel()
-
-	resultAny, err, _ := s.limitFlight.Do(cacheKey, func() (interface{}, error) {
-		return s.checkRateLimit(flightCtx, r, userID, false)
-	})
+	// Each request spends its own token. The call ignores client cancellation
+	// (the limiter HTTP client's timeout bounds it) so a disconnect cannot leave
+	// a circuit-breaker probe taken but unrecorded.
+	result, err := s.checkRateLimit(context.WithoutCancel(ctx), r, userID)
 	if err != nil {
 		elapsed := time.Since(start).Seconds()
 		metrics.RecordDependencyFailure("central_limiter", "sidecar", elapsed)
@@ -504,7 +578,6 @@ func (s *Sidecar) serveNormal(w http.ResponseWriter, r *http.Request, userID str
 		return
 	}
 
-	result := resultAny.(limitResult)
 	if !result.allowed {
 		s.storeDenial(cacheKey, CacheEntry{
 			Allowed:    false,
@@ -534,7 +607,7 @@ func (s *Sidecar) writeDenial(w http.ResponseWriter, limit, remaining int, retry
 	http.Error(w, "Too many requests", http.StatusTooManyRequests)
 }
 
-func (s *Sidecar) checkRateLimit(ctx context.Context, r *http.Request, userID string, idempotentReplay bool) (limitResult, error) {
+func (s *Sidecar) checkRateLimit(ctx context.Context, r *http.Request, userID string) (limitResult, error) {
 	ctx, span := telemetry.StartSpan(ctx, "sidecar.rate_limit_check",
 		attribute.Bool("hierarchical", s.useHierarchical),
 	)
@@ -573,29 +646,19 @@ func (s *Sidecar) checkRateLimit(ctx context.Context, r *http.Request, userID st
 	var req *http.Request
 	var err error
 
-	replayParam := ""
-	if idempotentReplay {
-		replayParam = "&idempotent_replay=true"
-	}
-
 	if s.useHierarchical {
 		endpoint := r.URL.Path
 		if endpoint == "" {
 			endpoint = "/"
 		}
 		checkURL := fmt.Sprintf(
-			"%s/check_hierarchical?endpoint=%s%s",
+			"%s/check_hierarchical?endpoint=%s",
 			s.limiterURL,
 			url.QueryEscape(endpoint),
-			replayParam,
 		)
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, checkURL, nil)
 	} else {
-		checkURL := fmt.Sprintf("%s/check", s.limiterURL)
-		if idempotentReplay {
-			checkURL += "?idempotent_replay=true"
-		}
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, checkURL, nil)
+		req, err = http.NewRequestWithContext(ctx, http.MethodGet, s.limiterURL+"/check", nil)
 	}
 	if err != nil {
 		callErr = err
@@ -741,6 +804,13 @@ func sidecarMetricsAuthKey(internalKey, metricsKey string) string {
 	return internalKey
 }
 
+// validateSidecarSecurity applies the shared weak-key rule to the key the sidecar
+// presents to the limiter: empty or dev-placeholder keys refuse startup unless
+// insecureDevMode is set, and strictSecurity with insecureDevMode always refuses.
+func validateSidecarSecurity(internalAPIKey string, strictSecurity, insecureDevMode bool) ([]string, error) {
+	return auth.CheckSecrets(strictSecurity, insecureDevMode, auth.Secret{Env: "INTERNAL_API_KEY", Value: internalAPIKey})
+}
+
 func main() {
 	logging.Init()
 
@@ -751,6 +821,19 @@ func main() {
 	}
 	if upstream == "" && os.Getenv("ENABLE_ROUTING") != "true" {
 		logging.Fatal("UPSTREAM_URL must be set when ENABLE_ROUTING is false")
+	}
+	internalAPIKey := os.Getenv("INTERNAL_API_KEY")
+	weakKeys, err := validateSidecarSecurity(internalAPIKey,
+		os.Getenv("STRICT_SECURITY") == "true", os.Getenv("INSECURE_DEV_MODE") == "true")
+	if err != nil {
+		logging.Fatal("refusing to start: " + err.Error())
+	}
+	for _, env := range weakKeys {
+		logging.Warn(context.Background(), "INSECURE_DEV_MODE: "+env+" is empty or a public dev placeholder — NEVER run this configuration outside local development",
+			"component", "sidecar",
+			"insecure_dev_mode", true,
+			"weak_key", env,
+		)
 	}
 
 	otelCfg := telemetry.LoadConfigFromEnv("rate-sidecar")
@@ -776,7 +859,6 @@ func main() {
 
 	useHierarchical := os.Getenv("USE_HIERARCHICAL") == "true"
 	allowQueryUserID := os.Getenv("ALLOW_QUERY_USER_ID") == "true"
-	internalAPIKey := os.Getenv("INTERNAL_API_KEY")
 	metricsRequireAuth := os.Getenv("METRICS_REQUIRE_AUTH") == "true"
 	metricsAPIKey := sidecarMetricsAuthKey(internalAPIKey, os.Getenv("METRICS_API_KEY"))
 	metricsKey := ""

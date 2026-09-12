@@ -9,7 +9,8 @@
 --
 -- Returns:
 --   {1, fence_token}            -> claimed (new or reclaimed)
---   {2, http_status, headers, body} -> replay cached response
+--   {2, http_status, headers, body, body_omitted} -> replay cached response
+--                               (body_omitted = 1: body was too large to store)
 --   {3, retry_after_ms}         -> in progress
 --   {0}                         -> hash mismatch
 
@@ -46,10 +47,10 @@ if status == 'completed' then
   local body = ''
   if body_ref == 'external' then
     body = redis.call('GET', body_key) or ''
-  else
+  elseif body_ref ~= 'omitted' then
     body = redis.call('HGET', meta_key, 'resp_body') or ''
   end
-  return {2, http_status, headers, body}
+  return {2, http_status, headers, body, body_ref == 'omitted' and 1 or 0}
 end
 
 if status == 'processing' or status == 'failed' then
@@ -59,7 +60,8 @@ if status == 'processing' or status == 'failed' then
       local http_status = redis.call('HGET', meta_key, 'http_status') or '500'
       local headers = redis.call('HGET', meta_key, 'resp_headers') or ''
       local body = redis.call('HGET', meta_key, 'resp_body') or ''
-      return {2, http_status, headers, body}
+      local omitted = redis.call('HGET', meta_key, 'body_ref') == 'omitted'
+      return {2, http_status, headers, body, omitted and 1 or 0}
     end
     return {3, lock_until - now_ms}
   end

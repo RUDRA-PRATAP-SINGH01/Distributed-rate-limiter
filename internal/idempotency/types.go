@@ -28,6 +28,7 @@ type ClaimResponse struct {
 	HTTPStatus   int
 	Headers      map[string]string
 	Body         []byte
+	BodyOmitted  bool // replay: the original body was too large to store
 }
 
 // CompleteRequest stores a finished upstream response.
@@ -38,24 +39,28 @@ type CompleteRequest struct {
 	HTTPStatus int
 	Headers    map[string]string
 	Body       []byte
+	// BodyOmitted stores status and headers without a body. Set when the
+	// response exceeded MaxBodyBytes; Complete also sets it for an oversized Body.
+	BodyOmitted bool
 }
 
 // FailRequest marks a processing record as failed (retryable).
 type FailRequest struct {
-	Scope      string
-	Key        string
-	FenceToken string
-	HTTPStatus int
-	Headers    map[string]string
-	Body       []byte
+	Scope       string
+	Key         string
+	FenceToken  string
+	HTTPStatus  int
+	Headers     map[string]string
+	Body        []byte
+	BodyOmitted bool // same meaning as CompleteRequest.BodyOmitted
 }
 
 // Config tunes TTLs and size limits for the idempotency store.
 type Config struct {
 	LockTTL         int64 // processing lease (ms)
 	CompletedTTL    int64 // retention after completion (ms)
-	MaxBodyBytes    int64
-	InlineThreshold int // body stored in HASH below this size
+	MaxBodyBytes    int64 // request limit and largest response body stored for replay
+	InlineThreshold int   // body stored in HASH below this size
 	FailOpen        bool
 }
 

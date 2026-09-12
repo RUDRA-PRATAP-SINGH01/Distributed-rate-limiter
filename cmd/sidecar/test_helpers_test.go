@@ -39,6 +39,7 @@ type mockLimiterHandler struct {
 	callCount int
 	lastUser  string
 	lastPath  string
+	lastQuery string
 	lastKey   string
 
 	// Concurrency control
@@ -50,6 +51,7 @@ func (h *mockLimiterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.callCount++
 	h.lastUser = r.Header.Get("X-User-ID")
 	h.lastPath = r.URL.Path
+	h.lastQuery = r.URL.RawQuery
 	h.lastKey = r.Header.Get("X-API-Key")
 	if h.lastKey == "" {
 		h.lastKey = r.Header.Get("X-Internal-API-Key")

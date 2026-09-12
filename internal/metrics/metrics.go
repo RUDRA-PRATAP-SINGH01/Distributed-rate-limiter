@@ -76,6 +76,14 @@ var (
 		},
 	)
 
+	IdempotencyPersistFailures = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "idempotency_persist_failures_total",
+			Help: "Idempotency Complete/Fail writes not persisted after retries (key stays processing until LockTTL)",
+		},
+		[]string{"op"},
+	)
+
 	IdempotencyRedisDuration = promauto.NewHistogram(
 		prometheus.HistogramOpts{
 			Name:    "idempotency_redis_duration_seconds",
@@ -296,6 +304,11 @@ func RecordIdempotencyClaim(result string) {
 
 func RecordIdempotencyComplete() {
 	IdempotencyCompletes.Inc()
+}
+
+// RecordIdempotencyPersistFailure counts an unpersisted outcome; op is "complete" or "fail".
+func RecordIdempotencyPersistFailure(op string) {
+	IdempotencyPersistFailures.WithLabelValues(op).Inc()
 }
 
 func RecordIdempotencyRedisDuration(duration float64) {
