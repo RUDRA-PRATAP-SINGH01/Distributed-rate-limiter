@@ -105,6 +105,30 @@ jobs:
           go test -count=1 -timeout 60s ./cmd/sidecar/ \
             -run 'TestSidecarHealth_LimiterAndRedisHealthy$'
 
+      # Security regression gates: no replay bypass (C-05), refuse weak/dev keys
+      # at startup, tenant-scoped hierarchical keys, user IDs validated before
+      # they reach Redis (N-15).
+      - name: Security gates (replay bypass, weak keys, tenant isolation, ID validation)
+        run: |
+          go test -count=1 -timeout 120s ./internal/auth/ ./internal/identity/ ./internal/limiter/ ./cmd/limiter/ ./cmd/sidecar/ \
+            -run 'TestIsWeakKey$|TestCheckSecrets$|TestValidateSecurity$|TestLoadConfig_StartupGate$|TestValidateSidecarSecurity$|TestSidecarMain_RefusesWeakKey$|TestCheckHandlers_IdempotentReplayParamConsumesQuota$|TestSidecar_NeverSendsIdempotentReplayParam$|TestHierarchicalKeys_TenantScopedAndUnambiguous$|TestHierarchicalHandler_UserBucketIsolatedPerTenant$|TestSidecar_CacheKeyIsTenantScoped$|TestValidateID$|TestResolveUserID_Validates$|TestCheckHandlers_InvalidUserIDRejected$|TestCheckHandlers_EmailStyleUserIDAllowed$|TestSidecar_InvalidUserIDRejected$|TestAdminAPI_InvalidOverrideIDRejected$|TestFlatBucket_DoesNotShareHierarchicalKeys$'
+
+      # Sidecar admission gates: K tokens admit exactly K of 100 concurrent
+      # requests (C-04, no singleflight), a cancelled request neither fails a concurrent one nor leaks a half-open breaker probe,
+      # and the denial-cache counter tracks real keys (never leaks or locks).
+      - name: Sidecar admission gates (per-request tokens, denial cache counter)
+        run: |
+          go test -count=1 -race -timeout 120s ./cmd/sidecar/ \
+            -run 'TestSidecar_ConcurrentRequestsEachSpendAToken$|TestSidecar_ConcurrentBurstAgainstRedisTokenBucket$|TestSidecar_ConcurrentDenialCacheMiss$|TestSidecar_CancelledRequestDoesNotAffectConcurrentRequest$|TestSidecar_DenialCacheCounterReturnsToZero$|TestSidecar_StoreDenialCountsKeysNotWrites$|TestSidecar_DenialCacheRecoversAfterCapAndExpiry$|TestSidecar_EvictKeepsFreshEntry$|TestSidecar_DenialCacheCounterUnderChurn$|TestSidecar_CB_CancelledHalfOpenProbesStillRecorded$'
+
+      # Idempotency persistence gates (C-06): a retry never re-runs the upstream
+      # once it answered, whatever the body size or a mid-body client disconnect; a same-fence retry after a lost reply succeeds; Complete/Fail errors are
+      # retried on a detached context, then logged and counted.
+      - name: Idempotency persistence gates (oversized bodies, Complete/Fail retry)
+        run: |
+          go test -count=1 -race -timeout 120s ./internal/idempotency/ ./cmd/sidecar/ \
+            -run 'TestResponseCapturerBoundsBuffer$|TestResponseCapturerFlushBeforeCommitKeepsStatus$|TestWriteClaimResponseBodyOmittedHeader$|TestCompleteBodyOmitted$|TestFailBodyOmittedReplayedDuringLock$|TestBodyOmittedStillFenced$|TestSidecar_IdempotentOversizedResponseNotReExecuted$|TestSidecar_IdempotencyPersistRetries$|TestPersistRetrySameFenceIsIdempotent$|TestSidecar_IdempotentClientDisconnectMidBodyNotReExecuted$|TestResponseCapturerStreamingKeepsTrailers$'
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
