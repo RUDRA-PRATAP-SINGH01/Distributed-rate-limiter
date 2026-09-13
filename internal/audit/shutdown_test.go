@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/redistest"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -238,6 +239,75 @@ func TestShutdown_RecordAfterShutdownDropped(t *testing.T) {
 	}
 	if stats["events_indexed"] != 0 {
 		t.Fatalf("expected no persisted events after shutdown drop, got %d", stats["events_indexed"])
+	}
+}
+
+// auditDroppedTotal reads audit_dropped_total from the default registry.
+func auditDroppedTotal(t *testing.T) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() == "audit_dropped_total" && len(mf.GetMetric()) == 1 {
+			return mf.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	t.Fatal("audit_dropped_total not registered")
+	return 0
+}
+
+func TestRecord_QueueFullDropsWithoutRedisWrite(t *testing.T) {
+	store, _, rdb := newAsyncStore(t, 1, 1)
+	defer rdb.Close()
+
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	store.beforeRecord = func() {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+	}
+
+	ctx := context.Background()
+	// Event 0 occupies the only worker, event 1 fills the one-slot queue.
+	if _, err := store.Record(ctx, sampleInput(0)); err != nil {
+		t.Fatalf("record 0: %v", err)
+	}
+	<-started
+	if _, err := store.Record(ctx, sampleInput(1)); err != nil {
+		t.Fatalf("record 1: %v", err)
+	}
+
+	before := auditDroppedTotal(t)
+	ev, err := store.Record(ctx, sampleInput(2))
+	if err != nil {
+		t.Fatalf("record 2: %v", err)
+	}
+	if ev.RequestID != "req-2" {
+		t.Fatalf("expected synthetic event for req-2, got %#v", ev)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("queue-full Record touched Redis inline: record() calls = %d, want 1", got)
+	}
+	if delta := auditDroppedTotal(t) - before; delta != 1 {
+		t.Fatalf("audit_dropped_total delta = %v, want 1", delta)
+	}
+
+	close(release)
+	shutdownCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := store.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	if got, err := store.GetByRequestID(ctx, "req-2"); err != nil || got != nil {
+		t.Fatalf("dropped event must not be persisted: %#v %v", got, err)
+	}
+	if got, err := store.GetByRequestID(ctx, "req-1"); err != nil || got == nil {
+		t.Fatalf("queued event should be persisted: %#v %v", got, err)
 	}
 }
 

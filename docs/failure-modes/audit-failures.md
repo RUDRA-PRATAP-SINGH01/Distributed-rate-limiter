@@ -29,9 +29,9 @@ Config defaults (`internal/audit/config.go`):
 `Store.Record` flow:
 
 1. If async: try non-blocking send to bounded queue.
-2. Queue full → `metrics.RecordAuditDropped()` (`audit_dropped_total++`); request still proceeds.
+2. Queue full → `metrics.RecordAuditDropped()` (`audit_dropped_total++`) and return; the event is not written and the request never waits on Redis.
 3. Shutdown begun → drop + `audit_dropped_total`.
-4. Sync fallback when async disabled or direct `record()` on overflow path.
+4. Inline `record()` only when async is disabled (`AUDIT_ASYNC=false`).
 
 ---
 

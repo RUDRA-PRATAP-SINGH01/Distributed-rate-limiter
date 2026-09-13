@@ -83,8 +83,10 @@ func (s *Store) Record(ctx context.Context, in RecordInput) (Event, error) {
 			s.mu.Unlock()
 			return Event{Decision: in.Decision, RequestID: in.RequestID}, nil
 		default:
+			// Queue full: drop, never write inline on the request path.
 			s.mu.Unlock()
 			metrics.RecordAuditDropped()
+			return Event{Decision: in.Decision, RequestID: in.RequestID}, nil
 		}
 	}
 	return s.record(ctx, in)
