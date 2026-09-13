@@ -44,14 +44,16 @@ services:
       - ADMIN_PORT=8082
       - ADMIN_API_KEY=dev-key-change-in-prod
       - INTERNAL_API_KEY=dev-internal-key-change-in-prod
+      # Dev keys above are public; this lets the service start with them (never in prod).
+      - INSECURE_DEV_MODE=true
       - ALLOW_QUERY_USER_ID=false
       - OVERRIDE_CACHE_TTL_MS=5000
       - ENABLE_AUDIT_TRAIL=true
       - AUDIT_RETENTION_HOURS=168
       - AUDIT_MAX_EVENTS=100000
     ports:
-      - "8080:8080"
-      - "8082:8082"
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8082:8082"
     networks:
       - rate-net
     depends_on:
@@ -137,6 +139,8 @@ services:
       - USE_HIERARCHICAL=false
       - FAIL_OPEN=false
       - INTERNAL_API_KEY=dev-internal-key-change-in-prod
+      # Dev keys above are public; this lets the service start with them (never in prod).
+      - INSECURE_DEV_MODE=true
       - ALLOW_QUERY_USER_ID=false
       - ALLOWED_PATHS=/
       - DEBUG=false

@@ -43,19 +43,20 @@ foreach ($rps in @(100,1000,5000)) {
 }
 
 docker rm -f limiter-tb-bench 2>$null | Out-Null
-docker run -d --name limiter-tb-bench --network distributed-rate-limiter_rate-net -p 8085:8080 `
+docker run -d --name limiter-tb-bench --network distributed-rate-limiter_rate-net -p 127.0.0.1:8085:8080 `
   -e PORT=8080 -e REDIS_ADDR=redis:6379 -e REDIS_PASSWORD=dev-redis-password `
   -e ALGORITHM=token -e CAPACITY=10 -e REFILL_RATE=10.0 `
-  -e INTERNAL_API_KEY=dev-internal-key-change-in-prod -e OTEL_ENABLED=false distributed-rate-limiter-limiter | Out-Null
+  -e INTERNAL_API_KEY=dev-internal-key-change-in-prod -e INSECURE_DEV_MODE=true -e OTEL_ENABLED=false distributed-rate-limiter-limiter | Out-Null
 Start-Sleep 8
 foreach ($rps in @(100,1000,5000)) {
-    $runs += Run-K6 "direct-token-$rps" (Join-Path $scripts 'direct-limiter.js') @{ TARGET_RPS=$rps; LIMITER_URL='http://localhost:8085'; ALGORITHM='token' }
+    $runs += Run-K6 "direct-token-$rps" (Join-Path $scripts 'direct-limiter.js') @{ TARGET_RPS=$rps; LIMITER_URL='http://127.0.0.1:8085'; ALGORITHM='token' }
 }
 foreach ($rps in @(100,1000)) {
     $runs += Run-K6 "hierarchical-$rps" (Join-Path $scripts 'hierarchical-limiter.js') @{ TARGET_RPS=$rps }
 }
 
 $runs += Run-K6 'denial-cache' (Join-Path $scripts 'denial-cache.js') @{}
+# same-user burst; singleflight.js keeps its historical name
 $runs += Run-K6 'singleflight' (Join-Path $scripts 'singleflight.js') @{}
 $runs += Run-K6 'multi-replica-500' (Join-Path $scripts 'multi-replica-e2e.js') @{ TARGET_RPS=500 }
 $runs += Run-K6 'idempotency-race' (Join-Path $scripts 'idempotency-race.js') @{}

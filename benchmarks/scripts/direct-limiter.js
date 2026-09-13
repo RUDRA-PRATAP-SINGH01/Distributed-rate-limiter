@@ -1,7 +1,7 @@
 import http from 'k6/http';
 
 // Direct limiter GET /check — unique user per request (flat quota path).
-const BASE = __ENV.LIMITER_URL || 'http://localhost:8080';
+const BASE = __ENV.LIMITER_URL || 'http://127.0.0.1:8080';
 const API_KEY = __ENV.INTERNAL_API_KEY || 'dev-internal-key-change-in-prod';
 const RATE = parseInt(__ENV.TARGET_RPS || '1000', 10);
 const DURATION = __ENV.DURATION || '60s';

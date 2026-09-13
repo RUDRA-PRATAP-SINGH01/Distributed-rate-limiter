@@ -79,16 +79,16 @@ foreach ($rps in @(100, 1000, 5000)) {
 # Token bucket — ephemeral limiter on :8085
 Write-Host "`n=== Starting token-bucket limiter on :8085 ===" -ForegroundColor Yellow
 docker rm -f limiter-tb-bench 2>$null | Out-Null
-docker run -d --name limiter-tb-bench --network distributed-rate-limiter_rate-net -p 8085:8080 `
+docker run -d --name limiter-tb-bench --network distributed-rate-limiter_rate-net -p 127.0.0.1:8085:8080 `
     -e PORT=8080 -e REDIS_ADDR=redis:6379 -e REDIS_PASSWORD=dev-redis-password `
     -e ALGORITHM=token -e CAPACITY=10 -e REFILL_RATE=10.0 `
-    -e INTERNAL_API_KEY=dev-internal-key-change-in-prod -e OTEL_ENABLED=false `
+    -e INTERNAL_API_KEY=dev-internal-key-change-in-prod -e INSECURE_DEV_MODE=true -e OTEL_ENABLED=false `
     distributed-rate-limiter-limiter | Out-Null
 Start-Sleep -Seconds 8
 
 foreach ($rps in @(100, 1000, 5000)) {
     $s = Run-K6 -Name "direct-token-$rps" -Script (Join-Path $scripts 'direct-limiter.js') -Env @{
-        TARGET_RPS = $rps; ALGORITHM = 'token'; LIMITER_URL = 'http://localhost:8085'; WARMUP = '10s'; DURATION = '60s'
+        TARGET_RPS = $rps; ALGORITHM = 'token'; LIMITER_URL = 'http://127.0.0.1:8085'; WARMUP = '10s'; DURATION = '60s'
     }
     $summaries += $s
 }
@@ -109,7 +109,7 @@ foreach ($rps in @(100, 1000, 5000)) {
     $summaries += $s
 }
 
-# E denial cache + F singleflight + G multi-replica + H idempotency
+# E denial cache + F same-user burst (singleflight.js, historical name) + G multi-replica + H idempotency
 $summaries += Run-K6 -Name 'denial-cache' -Script (Join-Path $scripts 'denial-cache.js') -Env @{}
 $summaries += Run-K6 -Name 'singleflight' -Script (Join-Path $scripts 'singleflight.js') -Env @{}
 $summaries += Run-K6 -Name 'multi-replica-500' -Script (Join-Path $scripts 'multi-replica-e2e.js') -Env @{

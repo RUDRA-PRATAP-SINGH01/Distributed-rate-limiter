@@ -97,7 +97,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $ok = $true
-$ok = (Wait-ForEndpoint "http://localhost:8080/health" "Limiter") -and $ok
+$ok = (Wait-ForEndpoint "http://127.0.0.1:8080/health" "Limiter") -and $ok
 $ok = (Wait-ForEndpoint "http://localhost:9090/health" "Sidecar") -and $ok
 $ok = (Wait-ForEndpoint "http://localhost:3000/api/health" "Grafana") -and $ok
 $ok = (Wait-ForEndpoint "http://localhost:9091/-/healthy" "Prometheus") -and $ok
@@ -157,7 +157,7 @@ Write-Host @"
     http://localhost:16686/
 
   Sidecar / Limiter
-    http://localhost:9090/   |   http://localhost:8080/health
+    http://localhost:9090/   |   http://127.0.0.1:8080/health
 
 Tips:
   - Grafana: set time range to Last 15 minutes, refresh 5s
