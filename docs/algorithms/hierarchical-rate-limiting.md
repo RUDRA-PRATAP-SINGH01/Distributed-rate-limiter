@@ -47,17 +47,19 @@ One four-key script is the production design.
 |-------|-------------|---------|
 | Global | `rate:global` | Shared across all traffic |
 | Tenant | `rate:tenant:{tenantID}` | Per-tenant bucket |
-| User | `rate:user:{userID}` | Per-user within tenant |
-| Endpoint | `rate:endpoint:{tenantID}:{path}` | Per-route cap |
+| User | `rate:user:{tenantID}\|{userID}` | Per-user within tenant |
+| Endpoint | `rate:endpoint:{tenantID}\|{path}` | Per-route cap within tenant |
 
-Constructed in `cmd/limiter/main.go`:
+Constructed by `hierarchicalKeys` in `cmd/limiter/check_handlers.go`:
 
 ```go
-globalKey := "rate:global"
-tenantKey := fmt.Sprintf("rate:tenant:%s", tenantID)
-userKey := fmt.Sprintf("rate:user:%s", userID)
-endpointKey := fmt.Sprintf("rate:endpoint:%s:%s", tenantID, endpoint)
+"rate:global",
+fmt.Sprintf("rate:tenant:%s", tenantID),
+fmt.Sprintf("rate:user:%s|%s", tenantID, userID),
+fmt.Sprintf("rate:endpoint:%s|%s", tenantID, endpoint),
 ```
+
+The same user ID in two tenants gets two buckets. `|` separates tenant from user/endpoint because `identity.ValidateID` allows `:` in tenant IDs (so `a:b`+`c` vs `a`+`b:c` would collide with `:`) but never `|`; the first `|` always ends the tenant ID. User IDs may contain `|` (`identity.ValidateUserID`, for IdP subjects like `auth0|...`); that stays unambiguous because the tenant comes first. User IDs may contain `|` (`identity.ValidateUserID`, for IdP subjects like `auth0|...`); that stays unambiguous because the tenant comes first.
 
 **Script contract** (`internal/limiter/lua/hierarchical.lua`):
 

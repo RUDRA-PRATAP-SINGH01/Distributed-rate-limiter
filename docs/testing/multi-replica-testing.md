@@ -58,7 +58,7 @@ Requires `ENABLE_IDEMPOTENCY=true` and shared Redis on both sidecars.
 
 | Test | File | Invariant |
 |------|------|-----------|
-| Singleflight | `cmd/sidecar/concurrency_test.go` | 1 limiter call per cache key burst |
+| Per-request admission | `cmd/sidecar/concurrency_test.go` | K tokens, 100 concurrent requests → exactly K allowed |
 | Override restart | `internal/override/override_test.go` | New limiter process reads Redis overrides |
 | Hierarchical | `internal/limiter/hierarchical_test.go` | Multi-level keys in Redis |
 

@@ -9,7 +9,7 @@ I needed a repeatable way to deploy the distributed rate limiter stack from loca
 Without documented deployment, things fall apart fast:
 
 - Engineers mix `go run` and compose, which leads to port conflicts (the chaos README warns about 8080, 8081, and 9090).
-- `ADMIN_API_KEY=dev-key-change-in-prod` leaks into production.
+- `ADMIN_API_KEY=dev-key-change-in-prod` leaks into production. (The limiter and sidecar now refuse to start with an empty or known dev key unless `INSECURE_DEV_MODE=true`, which only the Compose files set.)
 - The HA stack starts under the wrong profile, and Sentinel drills fail silently.
 - Sidecar behavior diverges across environments because `FAIL_OPEN=false` vs `true` is easy to get wrong.
 
@@ -73,6 +73,7 @@ ENABLE_ADMIN_API=true
 ADMIN_PORT=8082
 ADMIN_API_KEY=dev-key-change-in-prod
 INTERNAL_API_KEY=dev-internal-key-change-in-prod
+INSECURE_DEV_MODE=true   # local only: lets the public dev keys start; remove in production
 OTEL_ENABLED=true
 OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318
 ```
@@ -88,7 +89,10 @@ ENABLE_IDEMPOTENCY=true
 FAIL_OPEN=false
 REDIS_ADDR=redis:6379
 INTERNAL_API_KEY=dev-internal-key-change-in-prod
+INSECURE_DEV_MODE=true   # local only
 ```
+
+Compose publishes the limiter ports `8080` and `8082` on `127.0.0.1` only; the sidecar `9090` stays on all interfaces.
 
 **Verify:**
 

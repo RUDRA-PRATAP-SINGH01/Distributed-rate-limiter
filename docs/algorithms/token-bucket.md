@@ -17,7 +17,7 @@ Refill math also needs sub-second precision for fairness: fractional tokens accu
 | Goal | Implementation |
 |------|----------------|
 | One atomic round-trip | Single `EVAL` via `redis.NewScript` |
-| Key isolation | `rate:{userID}` per identity (`fmt.Sprintf("rate:%s", userID)`) |
+| Key isolation | `rate:flat:{userID}` per identity (`flatBucketKey`); the `flat:` segment keeps it apart from the hierarchical `rate:global` / `rate:tenant:*` / `rate:user:*` / `rate:endpoint:*` keys |
 | Millisecond refill | `redis.call('TIME')` in Lua; ARGV[3] is ignored (rolling-deploy compat) |
 | Denied = no deduct | Script compares `floor(new_tokens) >= requested` before subtracting |
 | Memory hygiene | `EXPIRE key 3600` on every write |
@@ -59,7 +59,7 @@ ARGV[4]  = requested (always 1)
 **Go invocation:**
 
 ```go
-key := fmt.Sprintf("rate:%s", userID)
+key := flatBucketKey(userID) // "rate:flat:" + userID
 tb.script.Run(ctx, rdb, []string{key}, capacity, refillRate, now, 1)
 ```
 

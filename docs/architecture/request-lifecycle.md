@@ -6,7 +6,7 @@ This document describes the sequential behavior of an HTTP request across the si
 
 ## Executive Summary
 
-All proxied requests enter through `ServeHTTP` in `cmd/sidecar/main.go`. After identity resolution, if `Idempotency-Key` is present and the method is mutating, the `serveIdempotent` path is used; otherwise `serveNormal`. Normal path: denial cache → singleflight → `checkRateLimit` → limiter HTTP → upstream proxy. The limiter runs Redis circuit guard and Lua quota on every check. Failure paths default to **fail-closed** (503); `FAIL_OPEN`, `IDEMPOTENCY_FAIL_OPEN`, and `CIRCUIT_FAIL_OPEN` are explicit opt-ins.
+All proxied requests enter through `ServeHTTP` in `cmd/sidecar/main.go`. After identity resolution, if `Idempotency-Key` is present and the method is mutating, the `serveIdempotent` path is used; otherwise `serveNormal`. Normal path: denial cache → `checkRateLimit` (one limiter call per request, never shared) → limiter HTTP → upstream proxy. The limiter runs Redis circuit guard and Lua quota on every check. Failure paths default to **fail-closed** (503); `FAIL_OPEN`, `IDEMPOTENCY_FAIL_OPEN`, and `CIRCUIT_FAIL_OPEN` are explicit opt-ins.
 
 ## Architecture
 
@@ -40,7 +40,6 @@ sequenceDiagram
     participant C as Client
     participant S as Sidecar :9090
     participant Cache as Denial cache
-    participant SF as singleflight
     participant L as Limiter :8080
     participant CB as cb:redis
     participant R as Redis
@@ -50,16 +49,13 @@ sequenceDiagram
     S->>S: pathAllowed, ResolveUserID
     S->>Cache: Load(cacheKey)
     Cache-->>S: miss or expired
-    S->>SF: Do(cacheKey, checkRateLimit)
-    SF->>L: GET /check (X-User-ID, INTERNAL_API_KEY)
+    S->>L: checkRateLimit: GET /check (X-User-ID, INTERNAL_API_KEY)
     L->>CB: Allow(redis)
     CB->>R: allow.lua EVAL
     R-->>CB: allowed
     L->>R: quota Lua EVAL
     R-->>L: allowed, remaining
-    L-->>SF: 200 JSON allowed:true
-    SF-->>S: limitResult allowed
-    S->>Cache: Store(entry, TTL=CACHE_TTL_MS)
+    L-->>S: 200 JSON allowed:true (allows are not cached)
     S->>U: reverse proxy / router.Forward
     U-->>C: upstream response
 ```
@@ -114,7 +110,7 @@ sequenceDiagram
         S-->>C: 409
     else ResultClaimed
         I-->>S: fence token
-        S->>L: checkRateLimit (no idempotent_replay param)
+        S->>L: checkRateLimit (normal quota check)
         alt denied
             L-->>S: 429
             S->>I: Complete(429 body)
@@ -129,7 +125,7 @@ sequenceDiagram
     end
 ```
 
-**Note:** The sidecar standard idempotent path does **not** send `idempotent_replay=true` to the limiter (`checkRateLimit` with `idempotentReplay=false`). The limiter's `?idempotent_replay=true` shortcut is for trusted callers only (`cmd/limiter/main.go`).
+**Note:** Replays of a completed key are served from `claim.lua` (`ResultReplay`) and never reach the limiter. A first-time claim always consumes quota through `checkRateLimit`. The limiter has no quota-bypass parameter: the old `?idempotent_replay=true` shortcut was removed (audit C-05) and is ignored if sent.
 
 ### 4. Hierarchical — USE_HIERARCHICAL=true
 
@@ -229,7 +225,7 @@ Sidecar limiter HTTP timeouts: `SIDECAR_LIMITER_HTTP_TIMEOUT_MS` default 1500ms 
 | File / Symbol | Responsibility |
 |---------------|----------------|
 | `cmd/sidecar/main.go` — `ServeHTTP` | Entry routing idempotent vs normal |
-| `cmd/sidecar/main.go` — `serveNormal` | Cache → singleflight → forward/deny |
+| `cmd/sidecar/main.go` — `serveNormal` | Cache → per-request limiter call → forward/deny |
 | `cmd/sidecar/main.go` — `serveIdempotent` | Claim → check → forward/complete/fail |
 | `cmd/sidecar/main.go` — `checkRateLimit` | Limiter HTTP, circuit record, header parse |
 | `cmd/limiter/main.go` — `/check` handler | Circuit, `limiterInstance.Allow`, audit |
@@ -240,9 +236,9 @@ Sidecar limiter HTTP timeouts: `SIDECAR_LIMITER_HTTP_TIMEOUT_MS` default 1500ms 
 
 ## Correctness Invariants
 
-1. **Allow never cached for serve**: Expired or `Allowed=true` cache entries do **not** skip the limiter (`serveNormal` lines 377–394).
+1. **Allow never cached for serve**: Expired or `Allowed=true` cache entries do **not** skip the limiter (`serveNormal`).
 2. **Denial cache does not weaken quota**: Only previously denied state is replayed; new allows come from Redis.
-3. **singleflight same key**: One limiter RTT in a concurrent burst (`limitFlight.Do(cacheKey, ...)`).
+3. **One token per admitted request**: every cache miss makes its own limiter call, so a concurrent burst of N with K tokens left forwards exactly K (C-04).
 4. **Idempotent deny persists**: On 429, `Complete` — same denial on replay (`serveIdempotent` lines 295–300).
 5. **Hierarchical endpoint**: Sidecar sends `r.URL.Path` as the `endpoint` query parameter.
 6. **Status code separation**: 429 = quota; 503 = infrastructure/policy unavailable.
@@ -262,8 +258,8 @@ Sidecar limiter HTTP timeouts: `SIDECAR_LIMITER_HTTP_TIMEOUT_MS` default 1500ms 
 
 ## Concurrency
 
-- **Normal allowed burst**: N concurrent same-user → singleflight → 1 Redis Lua; N upstream forwards after shared result.
-- **Normal denied burst**: First miss → singleflight → 1 limiter call; rest share same flight; then cache serves 429.
+- **Normal allowed burst**: N concurrent same-user → N limiter calls → N Redis Lua evaluations; only the requests that got a token are forwarded.
+- **Normal denied burst**: requests that miss the cache each call the limiter and get 429; once the first denial is stored, the cache serves 429 without a limiter call.
 - **Idempotent**: Claim Lua serializes same key; concurrent duplicates → `ResultInProgress` / replay.
 - **Cross-sidecar**: No shared denial cache — duplicate limiter calls possible on two replicas (correctness preserved, optimization lost).
 
@@ -280,14 +276,13 @@ Sidecar limiter HTTP timeouts: `SIDECAR_LIMITER_HTTP_TIMEOUT_MS` default 1500ms 
 |----------|--------|-------|
 | Denial cache second hit = 0 extra limiter calls | TEST-PROVEN | `TestSidecar_DenialCache` |
 | Allowance re-queries limiter despite cache entry | TEST-PROVEN | `TestSidecar_AllowanceCache` |
-| 100 goroutines → 1 limiter call | TEST-PROVEN | `TestSidecar_SingleflightCollapse` |
+| 100 goroutines, K tokens → exactly K allowed (fake limiter and Redis Lua bucket) | TEST-PROVEN | `TestSidecar_ConcurrentRequestsEachSpendAToken`, `TestSidecar_ConcurrentBurstAgainstRedisTokenBucket` |
 | Redis closed → 503, no address leak | TEST-PROVEN | `TestRedisFailure_Handling` |
-| Hierarchical handler four keys | SOURCE-PROVEN | `cmd/limiter/main.go` lines 287–303 |
+| Hierarchical handler four keys | SOURCE-PROVEN | `hierarchicalKeys` in `cmd/limiter/check_handlers.go` |
 | FAIL_OPEN logs warning on forward | SOURCE-PROVEN | `serveNormal` lines 416–421 |
 
 ## Known Limitations
 
 - Idempotent path **not** exactly-once upstream — crash between upstream success and `Complete` may duplicate (`docs/limitations.md`).
-- `idempotent_replay=true` limiter shortcut not used in sidecar idempotent flow.
 - Hierarchical + flat cache key differs — tenant/path isolation only in hierarchical mode.
-- k6 `singleflight.js` is functional; collapse ratio is not a dedicated metric (see `TestSidecar_SingleflightCollapse`).
+- k6 `singleflight.js` (kept under its historical name) is a same-user burst; it checks behaviour under load, not exact admission counts (see `TestSidecar_ConcurrentRequestsEachSpendAToken`).

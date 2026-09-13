@@ -76,7 +76,6 @@ Clients reconnect via Sentinel-aware client (`REDIS_MODE=sentinel`). Connection 
 |---------|--------------|----------|
 | Limiter | Quota in Redis — preserved | Sidecar `/health` follows limiter probe |
 | Sidecar | Local denial cache **lost** | Safe — allowances re-check limiter |
-| Sidecar | singleflight groups **lost** | Safe — may duplicate limiter calls briefly |
 | Redis | All shared state | Restore from persistence / replica |
 
 Override cache (`OVERRIDE_CACHE_TTL_MS`) repopulates from Redis on first check after limiter restart.

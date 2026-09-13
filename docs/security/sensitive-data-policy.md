@@ -44,14 +44,16 @@ Circuit responses may include `circuit_state` enum — not infrastructure detail
 
 Production: identity must come from trusted gateway header, not client-supplied query params.
 
+User IDs must pass `identity.ValidateUserID` and tenant IDs `identity.ValidateID` (header or query): at most 128 bytes of UTF-8 made of Unicode letters, digits, combining marks and `- _ . : @ +` (so email-style and decomposed/Indic IDs work). User IDs may also contain `|` (IdP subjects like `auth0|...`); tenant IDs may not, because `|` ends the tenant in `rate:user:{tenant}|{user}`. `{` `}` (Redis Cluster hash tags), `/`, whitespace and control characters are rejected. A bad ID gets HTTP 400 before any Redis key, cache entry, idempotency record, audit event or upstream call is made with it.
+
 ---
 
 ## Secrets in configuration
 
 | Secret | Env var | Must not |
 |--------|---------|----------|
-| Limiter auth | `INTERNAL_API_KEY` | Commit to git, log at startup |
-| Admin | `ADMIN_API_KEY` | Use default in prod (`STRICT_SECURITY` guards) |
+| Limiter auth | `INTERNAL_API_KEY` | Commit to git, log at startup, be empty or a dev placeholder (startup refuses) |
+| Admin | `ADMIN_API_KEY` | Use the default `dev-key-change-in-prod` or any known dev key (startup refuses it unless `INSECURE_DEV_MODE=true`) |
 | Redis | `REDIS_PASSWORD`, `REDIS_SENTINEL_PASSWORD` | Appear in `/health` JSON |
 | Metrics | `METRICS_API_KEY` | Expose in public scrape without TLS |
 

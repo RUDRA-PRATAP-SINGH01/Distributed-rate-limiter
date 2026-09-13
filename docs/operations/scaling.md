@@ -49,7 +49,7 @@ Benchmark multi-replica scripts target both sidecars (e.g. `:9090` and `:9092`).
 
 - **Redis** — single authoritative quota store; all limiter replicas execute the same Lua scripts against shared keys.
 - **Limiter replicas** — horizontally scalable; no in-process quota state.
-- **Sidecar replicas** — independent denial caches and singleflight groups; allowances always re-check central limiter.
+- **Sidecar replicas** — independent denial caches; every request not answered by the cache calls the central limiter.
 
 Correctness under multi-replica load: `benchmarks/scripts/multi-replica-e2e.js`, `docs/correctness/multi-replica-correctness.md`.
 

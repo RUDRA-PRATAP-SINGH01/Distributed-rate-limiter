@@ -55,7 +55,7 @@ Raw artifacts: `benchmarks/results/a1de9ec-final/raw/`
 
 ```
 Client (k6)
-  → Sidecar :9090  [denial cache, singleflight, idempotency, routing optional]
+  → Sidecar :9090  [denial cache, singleflight (removed since, C-04), idempotency, routing optional]
     → Limiter :8080  [flat /check or /check_hierarchical, Redis circuit guard]
       → Redis :6379  [Lua: sliding_window | token_bucket | hierarchical | idempotency | cb:*]
         → Demo :8081 (sidecar e2e only)
@@ -127,14 +127,15 @@ Evidence: **BENCHMARK-PROVEN** + **SOURCE-PROVEN** (denial-only cache in `cmd/si
 
 ---
 
-## 9. Singleflight
+## 9. Same-user burst (formerly singleflight)
 
-| Test | Client requests | Limiter calls | Evidence |
-|------|-----------------|---------------|----------|
-| `TestSidecar_SingleflightCollapse` | 100 concurrent | **1** | TEST-PROVEN |
-| k6 `singleflight.js` | 100 burst | Not instrumented at runtime | Functional only |
+> **Superseded.** This run measured singleflight, which shared one limiter result across concurrent requests. That let one token admit every waiting request (audit finding C-04), so singleflight was removed. Each request now makes its own limiter call.
 
-Architecture guarantee: **100 concurrent identical user keys collapse to 1 limiter round-trip** (TEST-PROVEN).
+| Test | Client requests | Result | Evidence |
+|------|-----------------|--------|----------|
+| `TestSidecar_ConcurrentRequestsEachSpendAToken` | 100 concurrent, K tokens | **exactly K allowed**, 100 limiter calls | TEST-PROVEN |
+| `TestSidecar_ConcurrentBurstAgainstRedisTokenBucket` | 100 concurrent, capacity 5 | **5 allowed, 95 denied** | TEST-PROVEN |
+| k6 `singleflight.js` (historical name) | 100 burst | Not instrumented at runtime | Functional only |
 
 ---
 
@@ -203,7 +204,7 @@ No sustained p99 drift, no error growth. **Short soak only** — does not prove 
 |----------|--------|------|---------|-----------|
 | Redis Lua atomic quota | ✓ | ✓ | ✓ | — |
 | Multi-sidecar no over-admit | ✓ | — | ✓ | — |
-| Singleflight collapse | ✓ | ✓ | — | — |
+| Concurrent same-user burst: exactly K of N allowed | ✓ | ✓ | — | — |
 | Denial cache no over-admit | ✓ | ✓ | — | ✓ (latency) |
 | Idempotency 1 winner concurrent | ✓ | ✓ | ✓ | — |
 | CB half-open global bound | ✓ | ✓ | ✓ | — |
@@ -233,7 +234,7 @@ go build ./...                      PASS
 2. **Hierarchical 4-key Lua** — not Redis Cluster hash-tag safe.
 3. **Idempotency** — duplicate upstream possible after crash + lease reclaim.
 4. **Override refresh** — one `GET config:generation` per hierarchical check; Redis read failure → bounded TTL staleness.
-5. **Process-local** denial cache / singleflight — safe for quota; not cross-replica.
+5. **Process-local** denial cache — safe for quota; not cross-replica.
 6. **Benchmarks** — localhost Docker ports; production network will differ.
 7. **No exactly-once** side-effect guarantee.
 
@@ -259,7 +260,7 @@ python benchmarks/scripts/parse-k6-stream.py benchmarks/results/a1de9ec-final/ra
 | **C. Fastest algorithm (comparable)?** | Sliding ≈ sidecar at knee; token bucket **higher peak** but p99 > 100 ms at 5k target |
 | **D. Sidecar overhead?** | **~+3.7 ms p50** at sustainable load |
 | **E. Global quota multi-replica?** | **Yes** — 10/50/60 proven |
-| **F. Singleflight collapse?** | **Yes** — TEST-PROVEN (1 limiter call / 100 clients) |
+| **F. Concurrent same-user burst admits only K?** | **Yes** — TEST-PROVEN (exactly K of 100; singleflight removed, C-04) |
 | **G. Redis outage?** | **~1 s** → 503 (fail-closed) |
 | **H. Limiter outage?** | **~500 ms** → 503 |
 | **I. Recovery speed?** | **~27 ms** to first 200 after Redis up |

@@ -42,6 +42,7 @@ Package comment in `metrics.go`:
 |--------|------|--------|
 | `idempotency_claims_total` | Counter | `result` |
 | `idempotency_completes_total` | Counter | — |
+| `idempotency_persist_failures_total` | Counter | `op` (`complete`, `fail`) — result not saved after retries; alert on any increase |
 | `idempotency_redis_duration_seconds` | Histogram | — |
 
 ---

@@ -88,7 +88,7 @@ k6 run -e TARGET_RPS=5000 benchmarks/scripts/sidecar-e2e.js
 
 # Correctness / specialty
 k6 run benchmarks/scripts/denial-cache.js
-k6 run benchmarks/scripts/singleflight.js
+k6 run benchmarks/scripts/singleflight.js   # same-user burst; name kept from the singleflight era
 k6 run -e TARGET_RPS=500 benchmarks/scripts/multi-replica-e2e.js
 k6 run benchmarks/scripts/idempotency-race.js   # expect 422 — use runtime test instead
 k6 run -e TARGET_RPS=300 -e DURATION=15m benchmarks/scripts/soak.js

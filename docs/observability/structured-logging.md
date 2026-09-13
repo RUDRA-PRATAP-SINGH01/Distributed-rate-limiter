@@ -67,16 +67,16 @@ Without OTEL, only `request_id` is guaranteed when requests pass through `WrapHa
 
 ## Fatal and startup logs
 
-`logging.Fatal(msg, args...)` logs at error level and `os.Exit(1)`. Used for config validation (`STRICT_SECURITY`), Redis ping failure at startup, and listen errors.
+`logging.Fatal(msg, args...)` logs at error level and `os.Exit(1)`. Used for the startup key gate (`refusing to start: ...` on empty or placeholder keys unless `INSECURE_DEV_MODE=true`), Redis ping failure at startup, and listen errors.
 
-Startup warnings (dev mode):
+Startup warnings:
 
-- Missing `INTERNAL_API_KEY` — `/check` reachable without auth.
-- Default `ADMIN_API_KEY` placeholder.
+- `INSECURE_DEV_MODE: <ENV> is empty or a public dev placeholder ...` — one per weak key, only when `INSECURE_DEV_MODE=true` let the process start anyway.
+- Limiter: admin API bound on all interfaces without TLS.
 - Sidecar: empty `ALLOWED_PATHS` (all paths proxied).
 - `FAIL_OPEN=true` on sidecar.
 
-These use `logging.Warn(nil, ...)` without request context.
+These use `logging.Warn(context.Background(), ...)` without request context.
 
 ---
 

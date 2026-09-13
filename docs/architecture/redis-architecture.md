@@ -34,7 +34,8 @@ Deterministic outage budget — **no command-level retry** (default):
 ## Key namespaces
 
 ```
-rate:*          — token bucket (HASH)
+rate:flat:*     — flat /check token bucket (HASH)
+rate:global, rate:tenant:*, rate:user:*, rate:endpoint:* — hierarchical buckets (HASH)
 sw:*            — sliding window (ZSET)
 config:*        — runtime overrides (HASH)
 config:generation — monotonic invalidation counter (STRING/int)
@@ -52,8 +53,8 @@ audit:*         — events + indexes (HASH + ZSET)
 | `sw:{userID}` | ZSET (ts → id) | `sliding_window.lua` | `/check` when `ALGORITHM=sliding` |
 | `rate:global` | HASH | `hierarchical.lua` | level 0 |
 | `rate:tenant:{tenantID}` | HASH | same | level 1 |
-| `rate:user:{userID}` | HASH | same | level 2 |
-| `rate:endpoint:{tenantID}:{path}` | HASH | same | level 3 |
+| `rate:user:{tenantID}\|{userID}` | HASH | same | level 2 (tenant-scoped) |
+| `rate:endpoint:{tenantID}\|{path}` | HASH | same | level 3 (tenant-scoped) |
 
 TTL: `EXPIRE 3600` on hierarchical/token keys (idle eviction).
 

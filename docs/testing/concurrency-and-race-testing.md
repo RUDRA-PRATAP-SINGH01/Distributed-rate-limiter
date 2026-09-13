@@ -30,17 +30,24 @@ Validates Redis Lua atomicity under burst — no over-admission beyond bucket ca
 
 ## Sidecar concurrency
 
-### Singleflight collapse
+### Per-request admission (C-04)
 
-`cmd/sidecar/concurrency_test.go` — **`TestSidecar_SingleflightCollapse`**:
+`cmd/sidecar/concurrency_test.go`:
 
-- 100 concurrent requests, same user, blocked limiter handler.
-- **Exactly 1** limiter HTTP call (`limitFlight.Do`).
-- All clients receive 200 or 429 — zero errors.
+- **`TestSidecar_ConcurrentRequestsEachSpendAToken`** — a fake limiter holds K tokens (K = 0, 1, 5, 50, 100) and blocks until all 100 same-user requests are in flight. Exactly K get 200, 100−K get 429, and the limiter sees 100 calls.
+- **`TestSidecar_ConcurrentBurstAgainstRedisTokenBucket`** — the sidecar in front of the real Redis Lua token bucket (miniredis, or Redis via `REDIS_TEST_ADDR`), capacity 5 → exactly 5 of 100 allowed.
+- **`TestSidecar_ConcurrentUsersEachCallLimiter`** — 100×user-A + 100×user-B → 200 limiter calls.
+- **`TestSidecar_CancelledRequestDoesNotAffectConcurrentRequest`** (`sidecar_test.go`) — cancelling one request does not fail another for the same user.
+- **`TestSidecar_CB_CancelledHalfOpenProbesStillRecorded`** (`circuit_breaker_test.go`) — cancelled half-open probes are still recorded; the breaker closes instead of leaking probe slots.
 
-### Cache concurrency
+### Denial cache counter
 
-`cmd/sidecar/cache_test.go` — parallel cache read/write under TTL.
+`cmd/sidecar/cache_test.go`:
+
+- **`TestSidecar_DenialCacheCounterReturnsToZero`** — counter back to 0 after entries expire and are evicted by lookup or sweeper.
+- **`TestSidecar_StoreDenialCountsKeysNotWrites`** — 100 goroutines storing one key leave the counter at 1; the cap is never exceeded.
+- **`TestSidecar_DenialCacheRecoversAfterCapAndExpiry`** — after the cap fills and entries expire, new denials are cached again.
+- **`TestSidecar_EvictKeepsFreshEntry`**, **`TestSidecar_DenialCacheCounterUnderChurn`** — concurrent store/evict/sweep keep the counter equal to the key count and never negative.
 
 ---
 
@@ -69,7 +76,7 @@ Unit tests: `internal/idempotency/store_test.go` for claim races with miniredis/
 
 ```bash
 go test -race -count=1 ./cmd/limiter/ -run Concurrency
-go test -race -count=1 ./cmd/sidecar/ -run Singleflight
+go test -race -count=1 ./cmd/sidecar/ -run 'Concurrent|DenialCache|StoreDenial'
 go test -race -count=1 ./internal/audit/ -run Shutdown
 ```
 

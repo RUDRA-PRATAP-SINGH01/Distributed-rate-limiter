@@ -82,7 +82,7 @@ Publishing only happy-path guarantees was rejected — the invalid 23-allowed ru
 2. **Replica lag:** Quota never read from replicas — writes go to primary only (SOURCE-PROVEN).
 3. **Clock skew across sidecars:** Refill drift at second/ms boundaries — bounded, not catastrophic.
 4. **FAIL_OPEN=true:** Breaks quota guarantee explicitly.
-5. **Idempotent replay path:** `idempotent_replay=true` skips Redis quota — only for stored response replay.
+5. **Idempotent replay path:** A replay of a completed `Idempotency-Key` is served by the sidecar from `claim.lua` without calling the limiter. The limiter itself has no quota-bypass parameter (`?idempotent_replay=true` removed, audit C-05; `TestCheckHandlers_IdempotentReplayParamConsumesQuota`).
 
 ## Operational concerns
 
@@ -100,7 +100,7 @@ Evidence refresh commands:
 
 ```bash
 go test ./internal/limiter/... -run Atomicity
-go test ./cmd/sidecar/... -run Singleflight
+go test ./cmd/sidecar/... -run 'ConcurrentRequestsEachSpendAToken|ConcurrentBurstAgainstRedisTokenBucket'
 go test ./internal/override/... -run VisibleAcrossReplicas
 ```
 
@@ -110,7 +110,7 @@ Strong guarantees have costs:
 
 - Every admission: ≥1 Redis RTT (hierarchical: 1 RTT, 4× Lua work).
 - Sustainable ~872 RPS e2e — not millions RPS per key.
-- Denial cache and singleflight improve efficiency **without** weakening strong quota guarantees.
+- The denial cache improves efficiency **without** weakening strong quota guarantees. Every request it does not answer makes its own limiter call; concurrent requests are never coalesced (C-04).
 
 ## Lessons learned
 

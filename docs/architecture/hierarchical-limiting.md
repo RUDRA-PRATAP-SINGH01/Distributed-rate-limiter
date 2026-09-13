@@ -11,8 +11,8 @@ flowchart TB
   REQ["/check_hierarchical"] --> MERGE["effectiveHierarchicalLimits()"]
   MERGE --> L0["L0: global — rate:global"]
   MERGE --> L1["L1: tenant — rate:tenant:{tenantID}"]
-  MERGE --> L2["L2: user — rate:user:{userID}"]
-  MERGE --> L3["L3: endpoint — rate:endpoint:{tenant}:{path}"]
+  MERGE --> L2["L2: user — rate:user:{tenant}#124;{userID}"]
+  MERGE --> L3["L3: endpoint — rate:endpoint:{tenant}#124;{path}"]
   L0 & L1 & L2 & L3 --> LUA["hierarchical.lua — single EVALSHA"]
   LUA -->|allowed=1| OK[200 + remaining]
   LUA -->|allowed=0| DENY[429]
@@ -24,22 +24,25 @@ flowchart TB
 |-------|-----------|----------------|--------------|
 | 0 Global | `rate:global` | `GLOBAL_CAPACITY`, `GLOBAL_REFILL_RATE` | `config:global:default` |
 | 1 Tenant | `rate:tenant:{tenantID}` | `TENANT_*` env | `config:tenant:{tenantID}` |
-| 2 User | `rate:user:{userID}` | `USER_*` env | `config:user:{userID}` |
-| 3 Endpoint | `rate:endpoint:{tenantID}:{endpoint}` | `ENDPOINT_*` env | `config:endpoint:{tenant\|endpoint}` |
+| 2 User | `rate:user:{tenantID}\|{userID}` | `USER_*` env | `config:user:{userID}` |
+| 3 Endpoint | `rate:endpoint:{tenantID}\|{endpoint}` | `ENDPOINT_*` env | `config:endpoint:{tenant\|endpoint}` |
 
 `tenantID` / `userID` come from headers (`identity` package); endpoint is the query param `?endpoint=/api/v1/foo`.
 
 ---
 
-## Endpoint keys — tenant isolation
+## User and endpoint keys — tenant isolation
 
-The endpoint bucket is **tenant-scoped**:
+The user and endpoint buckets are **tenant-scoped** (`hierarchicalKeys` in `cmd/limiter/check_handlers.go`):
 
 ```
-rate:endpoint:{tenantID}:{path}
+rate:user:{tenantID}|{userID}
+rate:endpoint:{tenantID}|{path}
 ```
 
-Two tenants with the same path (`/api/login`) do **not** share — override ID is also `tenantID + "|" + endpoint` (`override.EndpointOverrideID`).
+The same user ID in two tenants does **not** share a user bucket, and two tenants with the same path (`/api/login`) do **not** share an endpoint bucket. `|` is the separator because tenant IDs may contain `:` but never `|` (`identity.ValidateID`), so tenant `a:b` + user `c` and tenant `a` + user `b:c` stay distinct. The endpoint override ID uses the same `tenantID + "|" + endpoint` form (`override.EndpointOverrideID`). The user **override** (`config:user:{userID}`) is still global per user ID, not per tenant. User IDs may contain `|` (`identity.ValidateUserID`); the key stays unambiguous because the first `|` ends the tenant.
+
+**Upgrade note:** the key change from `rate:user:{userID}` / `rate:endpoint:{path}` to the tenant-scoped form starts every user and endpoint bucket fresh on deploy (old keys expire on their own TTL). While old and new limiter replicas run side by side, each version spends its own bucket, so a user or endpoint can be admitted up to 2x its quota for the rollout window. Use a recreate (stop-then-start) deploy, or keep the rollout short, if that burst matters. The tenant bucket key is unchanged. Flat `/check` token buckets moved from `rate:{userID}` to `rate:flat:{userID}` (a user named `global` or `tenant:acme` used to share the hierarchical bucket), so they also start fresh once.
 
 Admin path example: `POST /admin/limits/endpoint/default%7C%2Fapi%2Fv1%2Fresource`
 

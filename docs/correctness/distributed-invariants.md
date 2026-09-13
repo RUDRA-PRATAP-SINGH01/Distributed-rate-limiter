@@ -8,7 +8,7 @@ Violating any invariant here is a severity-1 correctness bug, not a performance 
 
 ## Why the problem exists
 
-Distributed rate limiting splits **stateless proxies** (sidecars) from **authoritative quota state** (Redis). Every optimization — denial cache, singleflight, override local cache — is a potential correctness leak if it allows more admissions than Redis would have granted.
+Distributed rate limiting splits **stateless proxies** (sidecars) from **authoritative quota state** (Redis). Every optimization — denial cache, override local cache — is a potential correctness leak if it allows more admissions than Redis would have granted. Singleflight was exactly such a leak (one token admitted every concurrent waiter, C-04) and was removed.
 
 Operators also confuse **429** (quota) with **503** (infrastructure). Mixing them causes wrong runbook actions during Redis outages.
 
@@ -122,7 +122,7 @@ Limiter shutdown sequence (`cmd/limiter/main.go`):
 - **Fail-closed default:** Redis down → 503 storm, but no silent over-admit.
 - **Denial cache staleness:** User may see 429 briefly after quota refills until TTL expires — under-admit acceptable, over-admit not.
 - **Best-effort audit:** Queue full or post-shutdown → `audit_dropped_total`; not a quota invariant.
-- **Idempotency replay skips quota:** `idempotent_replay=true` on hierarchical check returns synthetic allow — by design for cached responses, not fresh admissions.
+- **Idempotency replay skips quota only in the sidecar:** a replay of a completed key is answered from the stored response (`claim.lua`) and never calls the limiter. Every limiter `/check` and `/check_hierarchical` call consumes quota; the former `?idempotent_replay=true` synthetic allow was removed (audit C-05).
 
 ## Failure modes
 
@@ -145,7 +145,7 @@ Invariants are not free:
 
 - Every **allow** path hits Redis (or limiter HTTP → Redis).
 - Denial cache converts Redis-bound abuse into process-local **429** at ~17k RPS hammer rate.
-- Singleflight collapses concurrent misses to one limiter RTT — safe because result is replayed to waiters identically.
+- No request coalescing: each cache miss costs one limiter RTT. Replaying one allow to concurrent waiters would admit N requests on one token (C-04).
 
 ## Lessons learned
 

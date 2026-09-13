@@ -4,7 +4,7 @@
 
 The system runs highly concurrent HTTP handlers across multiple processes. I need a clear model of **what serializes where**, which races are impossible by design, and which optimizations only reduce load without changing semantics.
 
-This document covers Lua atomicity, sidecar singleflight, `sync.Map` caches, and audit mutex boundaries.
+This document covers Lua atomicity, sidecar per-request admission, `sync.Map` caches, and audit mutex boundaries.
 
 ## Why the problem exists
 
@@ -21,7 +21,7 @@ Without explicit serialization at the shared store, quota races return.
 | Layer | Serialization mechanism | Scope |
 |-------|------------------------|-------|
 | Quota state | Redis Lua (single-threaded primary) | Global |
-| Concurrent limiter misses (same key) | `singleflight.Group` | Per sidecar process |
+| Concurrent limiter misses (same key) | None in the sidecar: each request makes its own limiter call; Redis Lua serializes | Global |
 | Denial / override cache | `sync.Map` | Per process |
 | Audit async lifecycle | `sync.Mutex` + `sync.WaitGroup` | Per limiter process |
 | HTTP handler safety | Standard Go net/http per-connection goroutines | Per process |
@@ -66,44 +66,40 @@ result, err := script.Run(ctx, rdb, keys, args...)
 
 **Proof:** `TestTokenBucket_Atomicity_30Goroutines` — 30 goroutines, cap=10 → exactly 10 wins (TEST-PROVEN). Same pattern for sliding window ZCARD and hierarchical all-or-nothing suites.
 
-### Sidecar singleflight
-
-```go
-type Sidecar struct {
-    cache       sync.Map
-    limitFlight singleflight.Group
-}
-```
+### Sidecar: one limiter call per request
 
 On cache miss (`serveNormal`):
 
 ```go
-resultAny, err, _ := s.limitFlight.Do(cacheKey, func() (interface{}, error) {
-    return s.checkRateLimit(ctx, r, userID, false)
-})
+result, err := s.checkRateLimit(ctx, r, userID)
 ```
 
 **Semantics:**
 
-- Concurrent requests sharing `cacheKey` execute **one** limiter HTTP call.
-- All waiters receive the same `limitResult`.
-- Different keys run in parallel — `TestSidecar_SingleflightKeyIsolation`: 100×user-A + 100×user-B → exactly **2** limiter calls.
+- Every request the denial cache does not answer spends its own token. Concurrent requests for one user are **not** coalesced.
+- Each call runs on `context.WithoutCancel` of its own request, bounded by the limiter HTTP client timeout. A client cancel does not abort the call, so the circuit-breaker outcome is always recorded and a half-open probe slot is never leaked; the token is spent either way.
 
-**Not a correctness requirement for quota:** Even without singleflight, Lua would still admit ≤cap. Singleflight reduces Redis/HTTP amplification.
+**Why singleflight was removed (C-04, H-12):** `singleflight.Group` ran one `/check` for all concurrent requests sharing `cacheKey` and handed the same allow to every waiter. One token admitted N requests, so throughput under a burst became N × the configured rate. The shared call also ran on the leader's context, so a leader disconnect failed every waiter. Lua atomicity only bounds what reaches Lua; it cannot bound requests that never call it.
 
 **Tests:**
 
-- `TestSidecar_SingleflightCollapse` — 100 concurrent → 1 limiter call (TEST-PROVEN).
-- `TestSidecar_ConcurrentDenialCacheMiss` — 50 concurrent denials → 1 limiter call, 0 upstream (TEST-PROVEN).
+- `TestSidecar_ConcurrentRequestsEachSpendAToken` — fake limiter with K tokens, 100 concurrent requests → exactly K × 200 and (100−K) × 429, 100 limiter calls (TEST-PROVEN).
+- `TestSidecar_ConcurrentBurstAgainstRedisTokenBucket` — sidecar in front of the Redis Lua token bucket, capacity 5 → exactly 5 allowed of 100 (TEST-PROVEN).
+- `TestSidecar_ConcurrentUsersEachCallLimiter` — 100×user-A + 100×user-B → 200 limiter calls.
+- `TestSidecar_ConcurrentDenialCacheMiss` — 50 concurrent denials → all 429, 0 upstream, one cache key (TEST-PROVEN).
+- `TestSidecar_CancelledRequestDoesNotAffectConcurrentRequest` — a cancelled request does not fail a concurrent one.
+- `TestSidecar_CB_CancelledHalfOpenProbesStillRecorded` — cancelling every half-open probe still records their outcomes, so the breaker closes.
 
 ### sync.Map caches
 
 **Sidecar denial cache** (`cache sync.Map`):
 
 - Stores `CacheEntry{Allowed, Remaining, Limit, RetryAfter, ExpiresAt}`.
-- Concurrent `Load`/`Store` safe without external mutex.
-- Only **denials** served from cache; allows ignored on hit.
-- Sweeper goroutine `Range`+`Delete` for TTL eviction.
+- Concurrent access safe without external mutex.
+- Only **denials** are stored and served; allows are never cached.
+- Bounded to 10,000 keys by an `atomic.Int64` counter that only `storeDenial` and `evictCacheEntry` change. `storeDenial` reserves a slot and inserts with `LoadOrStore`, so the counter grows only for a new key; `evictCacheEntry` decrements only when `CompareAndDelete` removed the entry. The counter equals the key count and never goes negative.
+- Expired entries are evicted on lookup and by the sweeper (`sweepExpiredDenials`), both through `evictCacheEntry`.
+- Tests: `TestSidecar_DenialCacheCounterReturnsToZero`, `TestSidecar_StoreDenialCountsKeysNotWrites`, `TestSidecar_DenialCacheRecoversAfterCapAndExpiry`, `TestSidecar_DenialCacheCounterUnderChurn` (`-race`).
 
 **Override store** (`internal/override/override.go`):
 
@@ -156,23 +152,22 @@ type Store struct {
 
 ## Tradeoffs
 
-- **singleflight thundering herd on different keys:** Only per-key collapse — 10,000 unique users → 10,000 flights.
-- **sync.Map vs RWMutex:** Chosen for read-heavy cache; no strong size bounds — sweeper mitigates.
+- **No request coalescing:** a burst of N same-user requests costs N limiter calls. That load is the price of admitting at most one request per token.
+- **sync.Map vs RWMutex:** Chosen for read-heavy cache; size bounded by the 10,000-key cap on insert.
 - **Audit drops under load:** `select default` on full queue — quota path unaffected, audit loss possible.
 - **Lua blocks Redis:** Long scripts (audit append + trim) delay other keys on same primary.
 
 ## Failure modes
 
-1. **singleflight shared panic:** Panic propagates to all waiters — rare; limiter errors return normally.
-2. **Stale denial cache entry:** TTL-bound; may extend 429 briefly after refill — under-admit only.
-3. **Generation refresh during Range delete:** Brief window where cache empty → extra Redis reads, not wrong values.
-4. **Shutdown timeout:** Workers may survive past deadline; Redis close skipped (`RedisCloseSafe` false).
-5. **Hot key Lua queueing:** Latency spikes, not quota violations.
+1. **Stale denial cache entry:** TTL-bound; may extend 429 briefly after refill — under-admit only.
+2. **Generation refresh during Range delete:** Brief window where cache empty → extra Redis reads, not wrong values.
+3. **Shutdown timeout:** Workers may survive past deadline; Redis close skipped (`RedisCloseSafe` false).
+4. **Hot key Lua queueing:** Latency spikes, not quota violations.
 
 ## Operational concerns
 
 - Run `go test -race ./cmd/sidecar/... ./internal/audit/... ./internal/circuitbreaker/...` in CI.
-- `singleflight.js` k6 burst — functional load, not instrumented for call count at runtime.
+- `singleflight.js` k6 same-user burst (historical name) — functional load, not instrumented for call count at runtime.
 - Monitor `rate_limiter_cache_hits_total` vs misses on sidecar.
 - Do not replace `sync.Map` denial cache with a mutex map without reviewing sweeper concurrency.
 
@@ -181,7 +176,7 @@ type Store struct {
 | Mechanism | Effect |
 |-----------|--------|
 | Lua atomicity | Correctness baseline; ~1 RTT per admit |
-| singleflight | 100 concurrent same user → 1 limiter RTT |
+| Per-request admission | 100 concurrent same user → 100 limiter RTTs (exact quota) |
 | Denial cache | 618k cached 429s at p99 7 ms (hammer test) |
 | Override sync.Map | Avoids Redis `HGETALL` on every hierarchical read when generation unchanged |
 
@@ -189,7 +184,7 @@ Redis single-threaded execution is the global ceiling (~870 RPS sustainable in b
 
 ## Lessons learned
 
-I initially thought singleflight was a **correctness** feature. It is a **load** feature. Lua provides correctness; singleflight saves money.
+I initially thought singleflight was a pure **load** feature that Lua made safe. It was not: it let one token admit every waiting request (C-04). Lua is correct only for the requests that reach it, and an admission must never be shared, so singleflight was removed.
 
 `sync.Map` for denial cache was controversial in review — a regular map+RWMutex is easier to reason about. `sync.Map` won for read-heavy abuse patterns without manual shard locking.
 

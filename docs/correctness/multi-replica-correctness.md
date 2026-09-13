@@ -11,7 +11,6 @@ This document covers runtime-proven multi-replica scenarios, the test harness, a
 Clients load-balance across sidecar replicas (`:9090`, `:9092` with `docker-compose.scale.yml`). Each replica has:
 
 - Its own `sync.Map` denial cache
-- Its own `singleflight.Group`
 - No shared memory
 
 Only Redis Lua provides the fleet-wide admission count. Process-local optimizations must not weaken that.

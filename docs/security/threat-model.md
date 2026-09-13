@@ -35,9 +35,12 @@
 
 | Threat | Mitigation in code |
 |--------|-------------------|
-| Anonymous quota consumption | `auth.RequireAPIKey` on `/check` (`INTERNAL_API_KEY`) |
-| Admin API abuse | `ADMIN_API_KEY` on admin routes; separate port `:8082` |
+| Anonymous quota consumption | `auth.RequireAPIKey` on `/check` (`INTERNAL_API_KEY`); startup refuses an empty/dev key |
+| Quota bypass via query flag | None exists: `?idempotent_replay=true` removed (C-05); every `/check*` call consumes quota |
+| Cross-tenant quota sharing | User/endpoint buckets keyed `rate:user:{tenant}\|{user}`, `rate:endpoint:{tenant}\|{endpoint}` |
+| Admin API abuse | `ADMIN_API_KEY` on admin routes; separate port `:8082`; startup refuses an empty/dev key while admin is enabled |
 | User ID spoofing via query | `ALLOW_QUERY_USER_ID=false` in prod; header-only identity |
+| Redis key / hash-tag injection via IDs | `ResolveUserID` runs `identity.ValidateUserID` and `ResolveTenantID` runs `identity.ValidateID` (max 128 bytes; letters/digits/marks/`-_.:@+`, plus `\|` for user IDs only); anything else is 400 before Redis. Admin `/admin/limits/{user,tenant}/<id>` uses the same check after the admin key check. Rotating *valid* IDs still mints fresh buckets (C-01) |
 | Timing & length attack on API keys | `auth.SecureCompare` (SHA-256 pre-hashed constant-time compare) in `internal/auth/middleware.go` |
 | Metrics scraping / recon | Optional `METRICS_REQUIRE_AUTH` |
 | Path traversal to internal routes | Sidecar `ALLOWED_PATHS` prefix allowlist |
@@ -47,14 +50,13 @@
 
 ---
 
-## Dev-mode warnings (logged at startup)
+## Startup refusals and dev-mode warnings
 
-- Missing `INTERNAL_API_KEY` — limiter `/check` open.
-- Default `ADMIN_API_KEY` placeholder.
+- Empty or dev-placeholder `INTERNAL_API_KEY` (limiter and sidecar), or `ADMIN_API_KEY` with the admin API enabled: **refuses to start**. With `INSECURE_DEV_MODE=true` it starts and logs one `INSECURE_DEV_MODE` warning per weak key.
 - Empty `ALLOWED_PATHS` — all paths proxied on sidecar.
 - `FAIL_OPEN=true` — forwards despite limiter/Redis errors.
 
-`STRICT_SECURITY=true` fatals on weak keys when admin API enabled.
+`STRICT_SECURITY=true` additionally refuses `INSECURE_DEV_MODE=true`.
 
 ---
 

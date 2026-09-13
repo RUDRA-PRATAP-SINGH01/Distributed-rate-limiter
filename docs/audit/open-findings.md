@@ -6,7 +6,7 @@
 
 **Date of this dump:** 2026-08-19. Line numbers match the working tree at that date. Re-read the cited files before editing; do not trust a line number if the surrounding code no longer matches the snippet described here.
 
-**Verdict of the audit:** do not ship to other teams as a production dependency until the six Critical items (`C-01`–`C-06`) are closed. `N-01`–`N-07` are closed. `N-08`–`N-17` remain open Medium items. Previously closed High/Medium items must not be re-implemented.
+**Verdict of the audit:** do not ship to other teams as a production dependency until the remaining Critical item (`C-01`) is closed (`C-02`, `C-03`, `C-04`, `C-05`, `C-06` are resolved). `N-01`–`N-07` are closed. `N-08`–`N-12` and `N-14`–`N-17` remain open Medium items (`N-13` closed with `C-06`). Previously closed High/Medium items must not be re-implemented.
 
 ---
 
@@ -22,7 +22,7 @@
 
 ### Product shape (one paragraph)
 
-Two binaries share Redis: `cmd/limiter` (HTTP `/check` and `/check_hierarchical`, Admin API on a second port) and `cmd/sidecar` (in-process proxy that asks the limiter, then forwards to an upstream or to `internal/routing`). Quota is Redis-authoritative and Lua-atomic. Sidecar denial cache and `singleflight` are **process-local optimizations** and must not weaken global quota. Identity is supposed to come from a trusted gateway via `X-User-ID`. The code currently trusts that header with no cryptographic check.
+Two binaries share Redis: `cmd/limiter` (HTTP `/check` and `/check_hierarchical`, Admin API on a second port) and `cmd/sidecar` (in-process proxy that asks the limiter, then forwards to an upstream or to `internal/routing`). Quota is Redis-authoritative and Lua-atomic. Sidecar denial cache is a **process-local optimization** and must not weaken global quota; every request it does not answer makes its own limiter call (`singleflight` was removed, C-04). Identity is supposed to come from a trusted gateway via `X-User-ID`. The code currently trusts that header with no cryptographic check.
 
 ---
 
@@ -42,6 +42,8 @@ Two binaries share Redis: `cmd/limiter` (HTTP `/check` and `/check_hierarchical`
 | M-06 | Audit index ZSETs auto-expire matching retention TTL; empty indexes DEL'd in Lua; user index capped at 1000; event hashes use ttl+60s so trim can still HGET; cap loop always ZREMs ghost members | `internal/audit/lua/append.lua`, `internal/audit/store_test.go` |
 | H-01 | Pre-boot topology check refuses `ENABLE_HIERARCHICAL=true` with `REDIS_MODE=cluster`; cluster client factory provided for flat check | `cmd/limiter/main.go`, `internal/redis/client.go` |
 | H-02 | Denial cache stores strictly denials (allows never enter the map), insert-time + sweeper cap (default 10k), sweeper 500ms | `cmd/sidecar/main.go`, `cmd/sidecar/cache_test.go` |
+| C-04 + H-12 | `singleflight` removed from `serveNormal`: every request the denial cache does not answer makes its own limiter call with its own ctx (the `context.WithoutCancel` workaround is gone; the limiter HTTP client timeout bounds the call). `golang.org/x/sync` dropped from `go.mod` | `cmd/sidecar/main.go` `serveNormal`, `TestSidecar_ConcurrentRequestsEachSpendAToken`, `TestSidecar_ConcurrentBurstAgainstRedisTokenBucket`, `TestSidecar_CancelledRequestDoesNotAffectConcurrentRequest` |
+| Denial-cache counter | `cacheSize` changes only in `storeDenial` (reserve a slot, `LoadOrStore`, so only a new key counts) and `evictCacheEntry` (`CompareAndDelete`, so only a real removal decrements); lookup and sweeper both evict through it. Counter equals key count, never negative, and the cap no longer locks the cache after entries expire | `cmd/sidecar/main.go`, `TestSidecar_DenialCacheCounterReturnsToZero`, `TestSidecar_StoreDenialCountsKeysNotWrites`, `TestSidecar_DenialCacheRecoversAfterCapAndExpiry`, `TestSidecar_DenialCacheCounterUnderChurn` |
 | H-03 | Deleted un-synchronized `RedisTokenBucket` prototype; production strictly uses `RedisAtomicTokenBucket` | `internal/limiter/redis_atomic_token_bucket.go` |
 | H-05 | Rate-limit 429 denials and transient 503s expire with transient `LockTTL` instead of poisoning idempotency keys with 24h `CompletedTTL`; `claim.lua` reclaims expired failures | `internal/idempotency/lua/claim.lua`, `internal/idempotency/store.go`, `cmd/sidecar/main.go` |
 | H-06 | Strict path allowlist: `path.Clean` then exact match or `prefix+"/"`; `ALLOWED_PATHS=/` remains match-all | `cmd/sidecar/main.go`, `cmd/sidecar/sidecar_test.go` |
@@ -57,6 +59,11 @@ Two binaries share Redis: `cmd/limiter` (HTTP `/check` and `/check_hierarchical`
 | N-05 | Gateway URL guard + guarded dial/redirect; IMDS always blocked; `ROUTING_ALLOW_PRIVATE` for Compose | `internal/routing/urlguard.go`, compose GATEWAYS |
 | N-06 | Terraform/Compose `ALLOW_QUERY_USER_ID=false`; template regression test; demo traffic uses `X-User-ID` | `ecs.tf`, `docker-compose*.yml`, `internal/identity/prod_templates_test.go` |
 | N-07 | `ResolveTenantID` gated by `ALLOW_QUERY_USER_ID`; charset/length; limiter + sidecar wired | `internal/identity/user.go`, hierarchical handler, sidecar `tenantID` |
+| N-15 (user part) | `ResolveUserID` runs `ValidateUserID` on header and query IDs (max 128 bytes UTF-8; letters/digits/combining marks/`-_.:@+`, and `\|` for IdP subjects; no `{`, `}`, `/`, whitespace, control chars) → 400 before quota, cache, idempotency, audit or upstream; tenant IDs use `ValidateID` (same set without `\|`); admin `/admin/limits/{user,tenant}/<id>` validates the same way, after the admin key check | `internal/identity/user.go`, `TestResolveUserID_Validates`, `TestCheckHandlers_InvalidUserIDRejected`, `TestSidecar_InvalidUserIDRejected`, `TestAdminAPI_InvalidOverrideIDRejected` |
+| C-02 + C-03 | Limiter and sidecar refuse to start when `INTERNAL_API_KEY` (and `ADMIN_API_KEY` while admin is enabled) is empty or a known dev placeholder, regardless of `STRICT_SECURITY`; `INSECURE_DEV_MODE=true` is the only opt-out (loud per-key warning) and is refused together with `STRICT_SECURITY=true`; Compose sets dev mode and binds limiter ports to `127.0.0.1` | `internal/auth/keys.go` (`IsWeakKey`, `CheckSecrets`), `cmd/limiter/config.go` `validateSecurity`, `cmd/sidecar/main.go` `validateSidecarSecurity`, `TestLoadConfig_StartupGate`, `TestSidecarMain_RefusesWeakKey` |
+| C-05 | `?idempotent_replay=true` deleted from `/check` and `/check_hierarchical` and from sidecar `checkRateLimit`; every limiter call consumes quota | `cmd/limiter/check_handlers.go`, `TestCheckHandlers_IdempotentReplayParamConsumesQuota`, `TestSidecar_NeverSendsIdempotentReplayParam` |
+| N-18 | Hierarchical user bucket is tenant-scoped: `rate:user:{tenant}\|{user}` (endpoint: `rate:endpoint:{tenant}\|{endpoint}`); `\|` cannot appear in a tenant ID so keys are unambiguous | `cmd/limiter/check_handlers.go` `hierarchicalKeys`, `TestHierarchicalKeys_TenantScopedAndUnambiguous`, `TestHierarchicalHandler_UserBucketIsolatedPerTenant`. Upgrade: user/endpoint buckets start fresh on deploy and a mixed-version fleet can admit up to 2x per-user/per-endpoint quota; prefer a recreate deploy (`docs/architecture/hierarchical-limiting.md`) |
+| C-06 + N-13 | `Complete`/`Fail` are retried on `context.WithoutCancel` + `idemPersistBudget`, then logged and counted (`idempotency_persist_failures_total`). `complete.lua`/`fail.lua` return success when the same fence re-sends after a lost reply, so a retry is never reported as a persist failure. A client disconnect mid-body (ReverseProxy `ErrAbortHandler` panic) still persists the started response as body-omitted, so a retry replays instead of re-executing. Limiter checks run on `context.WithoutCancel` (bounded by the limiter HTTP client timeout) so a cancelled request cannot leave a half-open breaker probe unrecorded. Streaming responses past the capture cap keep their trailers | `cmd/sidecar/main.go` `forwardIdempotent`/`persistCaptured`, `internal/idempotency/lua/complete.lua`, `fail.lua`, `capturer.go`, `TestSidecar_IdempotencyPersistRetries`, `TestPersistRetrySameFenceIsIdempotent`, `TestSidecar_IdempotentClientDisconnectMidBodyNotReExecuted`, `TestSidecar_CB_CancelledHalfOpenProbesStillRecorded`, `TestResponseCapturerStreamingKeepsTrailers` |
 
 Toolchain pin `go 1.25.0` + `toolchain go1.26.6` in `go.mod` is load-bearing for the vuln job (stdlib CVEs). Bump the toolchain when `govulncheck` reports a new stdlib advisory. Do not drop it.
 
@@ -64,7 +71,7 @@ Toolchain pin `go 1.25.0` + `toolchain go1.26.6` in `go.mod` is load-bearing for
 
 ## Open findings
 
-Counts: **6 Critical, 0 High, 10 Medium** still open. `N-01`–`N-07` are closed. H-01–H-12 and M-01–M-08 remain closed (no regression). Remaining new IDs are `N-08`–`N-17`. Two correction rows (`X-01`, `X-02`) are not defects.
+Counts: **1 Critical, 0 High, 9 Medium** still open. `C-02`, `C-03`, `C-04`, `C-05`, `C-06`, `N-13` and `N-18` are **RESOLVED** (briefs kept below for context). `N-01`–`N-07` are closed. H-01–H-12 and M-01–M-08 remain closed (no regression). Remaining new IDs are `N-08`–`N-17`. Two correction rows (`X-01`, `X-02`) are not defects.
 
 ---
 
@@ -112,6 +119,8 @@ This is the identity trust boundary. A rate limiter that takes identity from the
 
 ### C-02 — empty `INTERNAL_API_KEY` leaves `/check` unauthenticated (Critical, Security)
 
+> **RESOLVED:** limiter and sidecar now refuse to start with an empty or dev-placeholder `INTERNAL_API_KEY` unless `INSECURE_DEV_MODE=true` (`validateSecurity`, `validateSidecarSecurity`, `auth.CheckSecrets`). `RequireAPIKey`'s empty bypass is kept only for `/metrics` (N-09 still open).
+
 **Files:** `cmd/limiter/config.go` (`LoadConfig`, ~62–108), `internal/auth/middleware.go` (`RequireAPIKey`).
 
 **What the code does today**
@@ -152,6 +161,8 @@ Compose/dev defaults will be copied into “just get it running” production.
 
 ### C-03 — Admin API ships with a public default key (Critical, Security)
 
+> **RESOLVED:** with `ENABLE_ADMIN_API=true`, an empty or known-placeholder `ADMIN_API_KEY` (including the built-in `dev-key-change-in-prod`) is fatal at startup without `STRICT_SECURITY`; only `INSECURE_DEV_MODE=true` allows it, with a warning. The default string is kept so dev mode never runs admin without a key.
+
 **Files:** `cmd/limiter/config.go` ~74–77, 101–114; `cmd/limiter/admin_api.go` (auth ~85, `ListenAndServe` ~47); `ENABLE_ADMIN_API` default `true`.
 
 **What the code does today**
@@ -183,6 +194,8 @@ Anyone who cloned the repo can:
 ---
 
 ### C-04 — singleflight shares one token across concurrent requests (Critical, Concurrency)
+
+> **RESOLVED:** `singleflight` is gone; each request the denial cache does not answer spends its own token with its own ctx, so K tokens admit exactly K of N concurrent requests (`TestSidecar_ConcurrentRequestsEachSpendAToken`, Redis-backed `TestSidecar_ConcurrentBurstAgainstRedisTokenBucket`). Concurrent denials are not coalesced either; the denial cache absorbs them once the first is stored.
 
 **Files:** `cmd/sidecar/main.go` `serveNormal` ~411–451; tests `cmd/sidecar/concurrency_test.go` ~76–79 (and similar suites).
 
@@ -230,6 +243,8 @@ Denial coalescing **is** a valid optimization: if the leader is denied, waiters 
 
 ### C-05 — `idempotent_replay=true` skips Lua and always allows (Critical, Security)
 
+> **RESOLVED:** the query parameter is gone from both limiter handlers (`cmd/limiter/check_handlers.go`) and from sidecar `checkRateLimit`; a request carrying it is metered like any other (N+1 → 429 on both endpoints).
+
 **Files:** `cmd/limiter/main.go` `/check` ~170–181 and `/check_hierarchical` ~271–289; sidecar helper `checkRateLimit(..., idempotentReplay bool)` ~504–525 **can** append the query param. Current `serveIdempotent` calls `checkRateLimit(..., false)` (~280), so the **sidecar does not use this bypass today**. The HTTP API still has it. Test helpers duplicate the same branch (`cmd/limiter/test_helpers_test.go`).
 
 **What the code does today**
@@ -261,6 +276,8 @@ Anyone who can call `/check` (see `C-02`) adds `?idempotent_replay=true` and get
 ---
 
 ### C-06 — ignored `Complete` errors → double-execute after success (Critical, Correctness)
+
+> **RESOLVED:** sidecar `persistIdempotent` retries `Complete`/`Fail` 3 times with backoff on a detached 1 s context, then logs an error (scope + request_id, never the body) and increments `idempotency_persist_failures_total{op}`; responses over `IDEMPOTENCY_MAX_BODY_BYTES` are streamed to the client and stored as status + headers (`body_ref=omitted`, replayed with `X-Idempotency-Body-Omitted: true`) instead of being dropped, so upstream is never re-executed while the record exists (`TestSidecar_IdempotentOversizedResponseNotReExecuted`, `TestSidecar_IdempotencyPersistRetries`, `TestResponseCapturerBoundsBuffer`, `TestCompleteBodyOmitted`).
 
 **Files:** `cmd/sidecar/main.go` `forwardIdempotent` ~339–340; also `_ = completeIdempotent` / `_ = failIdempotent` at ~292, 301, 328.
 
@@ -296,7 +313,7 @@ Payments, POSTs, anything with `Idempotency-Key`: client got 200, retry with the
 
 ## New from re-audit (2026-08-19)
 
-These IDs were not in the original C/H/M register. **`N-01`–`N-07` are closed** (see [Already fixed](#already-fixed--do-not-redo)). **`N-08`–`N-17` are still open** — full briefs below. Do not confuse them with the historical H-02+ writeups after this section, which stay as closed-issue context.
+These IDs were not in the original C/H/M register. **`N-01`–`N-07` are closed** (see [Already fixed](#already-fixed--do-not-redo)). **`N-08`–`N-12` and `N-14`–`N-17` are still open** (`N-13` closed with `C-06`) — full briefs below. Do not confuse them with the historical H-02+ writeups after this section, which stay as closed-issue context.
 
 | ID | Sev | Status | Title |
 |----|-----|--------|--------|
@@ -312,11 +329,12 @@ These IDs were not in the original C/H/M register. **`N-01`–`N-07` are closed*
 | N-10 | Medium | Open | Public `/health` returns Redis `mode` / `master_addr` |
 | N-11 | Medium | Open | Terraform plaintext env secrets + `allowed_cidr=0.0.0.0/0` |
 | N-12 | Medium | Open | Default reverse-proxy path has no `MaxBytesReader` (H-10 only covered routing/idempotent) |
-| N-13 | Medium | Open | Idempotent Fail/Complete still use `r.Context()` (H-12 only detached `serveNormal`) |
+| N-13 | Medium | **Fixed** | Idempotent Fail/Complete and limiter checks now run on detached contexts (closed with C-06) |
 | N-14 | Medium | Open | Audit tenant ZSET has no ZCARD cap (user index capped at 1000) |
-| N-15 | Medium | Open | User/endpoint strings unsanitized before Redis keys (tenant charset landed in N-07) |
+| N-15 | Medium | **Partly fixed** | User IDs now validated by `ResolveUserID` (400 on bad charset/length); `endpoint` query string still unsanitized |
 | N-16 | Medium | Open | Hierarchical `Retry-After` is `1/min(refill)` not a measured wait |
 | N-17 | Medium | Open | CI `redis-integration` skips `cmd/limiter` and `cmd/sidecar` |
+| N-18 | High | **Fixed** | Hierarchical user bucket `rate:user:{user}` was shared across tenants; now `rate:user:{tenant}\|{user}`. Flat token buckets moved to `rate:flat:{user}` so the user IDs `global` / `tenant:<t>` no longer alias hierarchical buckets (`TestFlatBucket_DoesNotShareHierarchicalKeys`) |
 
 Live visual: `production-readiness-reaudit.canvas.tsx` in the workspace `canvases/` directory.
 
@@ -463,9 +481,11 @@ Public sidecar + slow/malicious client POST → sidecar buffers or streams unbou
 
 ---
 
-### N-13 — idempotent Fail/Complete still use `r.Context()` (Medium, Correctness)
+### N-13 — idempotent Fail/Complete used `r.Context()` (Medium, Correctness) — RESOLVED
 
-**Files:** `cmd/sidecar/main.go` `serveIdempotent` / `forwardIdempotent`. `serveNormal` limiter flight uses `context.WithoutCancel` + timeout (`H-12`, ~480). Idempotent path still:
+> **RESOLVED:** `Complete`/`Fail` run on `context.WithoutCancel` + `idemPersistBudget` (closed with `C-06`, `TestSidecar_IdempotencyPersistRetries/complete_survives_client_cancel`). `checkRateLimit` on both the idempotent and normal paths now runs on `context.WithoutCancel(ctx)`, bounded by the limiter HTTP client timeout: a cancel in the middle of a half-open probe otherwise skipped `Record` and leaked the probe slot (`TestSidecar_CB_CancelledHalfOpenProbesStillRecorded`). The brief below describes the code before the fix.
+
+**Files:** `cmd/sidecar/main.go` `serveIdempotent` / `forwardIdempotent`. Before the fix, a cancelled request ctx also aborted its limiter call and the circuit-breaker `Record`, which leaked half-open probe slots, so a cancel did not only affect its own request. Idempotent path was:
 
 ```go
 result, err := s.checkRateLimit(ctx, r, userID, false) // ctx is r.Context()
@@ -488,7 +508,7 @@ Same double-execute as `C-06`, triggered by a cancelled request ctx rather than 
 **Constraints for a real fix**
 
 - `Fail` / `Complete` after the client has an answer: `context.WithoutCancel` + a short timeout budget (Redis client already times out). Keep the fence token.
-- Idempotent `checkRateLimit` should use the same detached budget as `serveNormal` (`H-12`), not the leader/client ctx.
+- Idempotent `checkRateLimit`: there is no shared leader any more (C-04), so the request ctx only aborts that request's own check. Decide separately whether a mutation should keep waiting for the limiter after its client is gone.
 - Tests: cancel the request context after `Commit` (or inject a cancelled ctx into `completeIdempotent`) and assert Redis still reaches `completed`/`failed`. Do not only test the happy path.
 - Do **not** treat this as closing `C-06`: swallowed errors still need retry + metric.
 
@@ -520,7 +540,9 @@ High-cardinality tenants → Redis memory ≈ distinct_tenants × index overhead
 
 **Files:** `internal/identity/user.go` `ResolveUserID` (no `ValidateID`); `cmd/limiter/main.go` hierarchical `userKey` / `endpointKey` ~320–322 (`endpoint := r.URL.Query().Get("endpoint")`); audit `RecordInput.UserID`; sidecar cache key `userID` + path.
 
-**What the code does today after N-07:** tenants go through `ValidateID` (max 128, letters/digits/`-_. :`). **Users do not.** Endpoint is a raw query string (paths can be long, include `..`, spaces, Unicode). Those strings are interpolated into `rate:user:%s`, `rate:endpoint:%s:%s`, `audit:{audit}:idx:user:%s`.
+**Status:** user part **resolved** — `ResolveUserID` now calls `ValidateID` (max 128, Unicode letters/digits plus `-_.:@+`), so `{`/`}`/`|`/`/`/whitespace/control-char or oversized user IDs get 400 on the sidecar, `/check`, `/check_hierarchical` and the user/tenant override admin routes before any Redis write. The endpoint part below is still open, and rotating *valid* IDs still mints fresh buckets (C-01).
+
+**What the code did before (users) / still does (endpoint):** tenants go through `ValidateID`; users did not. Endpoint is a raw query string (paths can be long, include `..`, spaces, Unicode). Those strings are interpolated into `rate:user:%s|%s` (tenant\|user, N-18), `rate:endpoint:%s|%s`, `audit:{audit}:idx:user:%s`.
 
 **Why it breaks production**
 
@@ -584,7 +606,7 @@ go test -count=1 -p 1 -v \
   ./internal/routing/...
 ```
 
-`REDIS_TEST_ADDR` is set. `cmd/limiter` and `cmd/sidecar` are **not** in the list. Those packages still run in the default `go test ./...` job against **miniredis**. C-05 (`idempotent_replay`), hierarchical HTTP, sidecar CB/idempotency wiring never hit real Redis in CI.
+`REDIS_TEST_ADDR` is set. `cmd/limiter` and `cmd/sidecar` are **not** in the list. Those packages still run in the default `go test ./...` job against **miniredis**. Hierarchical HTTP, sidecar CB/idempotency wiring never hit real Redis in CI.
 
 **Why it breaks production**
 
@@ -819,6 +841,8 @@ Add a test: limiter returns 200 + invalid JSON; after enough samples the sidecar
 
 ### H-12 — singleflight leader cancellation cascades to waiters (High, Concurrency)
 
+> **SUPERSEDED BY C-04:** singleflight was removed, so there is no leader ctx to inherit. The `context.WithoutCancel` + timeout workaround described below was deleted with it; each request uses its own ctx and the limiter HTTP client timeout.
+
 **Files:** same `Do` as `C-04`: `cmd/sidecar/main.go` ~411–413.
 
 **What the code does today**
@@ -861,14 +885,14 @@ Work in **passes that share files**, not strictly by ID.
 
 | Pass | IDs | Why together |
 |------|-----|----------------|
-| **P0 identity + auth** | C-01, C-02, C-03 | Same trust boundary. Empty key, default admin key, spoofable `X-User-ID` (N-06/N-07 query gates landed; header spoof remains C-01). H-09 bind/TLS already landed. |
-| **P0 limiter API** | C-05 | Delete `idempotent_replay` while touching `cmd/limiter/main.go`. |
-| **P1 sidecar admission** | C-04, N-12 | Per-request consume; body cap on the default proxy. N-03 Record-on-reject closed. H-02/H-11/H-12 already landed. |
-| **P1 idempotency** | C-06, N-13 | Complete/Fail retry + detached ctx. N-02 hash tags and N-04 5xx Fail landed. H-05 LockTTL Fail already landed. |
+| **P0 identity + auth** | C-01 (C-02, C-03 resolved) | Same trust boundary. Empty key, default admin key, spoofable `X-User-ID` (N-06/N-07 query gates landed; header spoof remains C-01). H-09 bind/TLS already landed. |
+| **P0 limiter API** | C-05 (resolved) | `idempotent_replay` deleted; handlers now live in `cmd/limiter/check_handlers.go`. |
+| **P1 sidecar admission** | N-12 (C-04 resolved) | Body cap on the default proxy. C-04 per-request consume landed (singleflight removed). N-03 Record-on-reject closed. H-02/H-11/H-12 already landed. |
+| **P1 idempotency** | (C-06, N-13 resolved) | Complete/Fail retry + detached ctx. N-02 hash tags and N-04 5xx Fail landed. H-05 LockTTL Fail already landed. |
 | **P2 routing / deploy** | N-11 | Terraform secrets/CIDR. N-05 gateway URL guard landed. |
-| **P3 hygiene** | N-08–N-10, N-14–N-17 | Metrics/health, tenant index cap, remaining ID sanitization, hierarchical Retry-After, CI `cmd/` matrix. |
+| **P3 hygiene** | N-08–N-10, N-14–N-17 | Metrics/health, tenant index cap, endpoint sanitization (N-15 user IDs landed), hierarchical Retry-After, CI `cmd/` matrix. |
 
-Do not start with remaining Medium items while C-01–C-06 are open. N-07 did **not** close C-01: `X-Tenant-ID` / `X-User-ID` headers are still client-set.
+Do not start with remaining Medium items while C-01 is open. N-07 did **not** close C-01: `X-Tenant-ID` / `X-User-ID` headers are still client-set.
 
 ---
 
@@ -881,7 +905,7 @@ Do not start with remaining Medium items while C-01–C-06 are open. N-07 did **
 | Limiter HTTP | `cmd/limiter/main.go`, `cmd/limiter/test_helpers_test.go` |
 | Sidecar | `cmd/sidecar/main.go`, `cmd/sidecar/concurrency_test.go`, `cmd/sidecar/cache_test.go` |
 | Idempotency | `internal/idempotency/lua/claim.lua`, `store.go`, sidecar complete/fail |
-| Hierarchical keys | `cmd/limiter/main.go`, `internal/limiter/lua/hierarchical.lua` |
+| Hierarchical keys | `cmd/limiter/check_handlers.go` (`hierarchicalKeys`), `internal/limiter/lua/hierarchical.lua` |
 | Circuit breaker | `lua/allow.lua`, `lua/record.lua`, `local_store.go`, tests |
 | Override | `internal/override/override.go` |
 | Audit | `internal/audit/lua/append.lua` (N-14 tenant ZCARD still open) |

@@ -6,7 +6,7 @@ This document describes the end-to-end architecture, major processes, network su
 
 ## Executive Summary
 
-Client traffic enters through the **sidecar** (`:9090`). On each request, the sidecar queries the central **limiter** (`:8080`) via HTTP `GET /check` or `GET /check_hierarchical`. The limiter maintains Lua-atomic quota state in **Redis** — this is the fleet-wide source of truth. The sidecar's in-memory denial cache and singleflight are process-local optimizations only; they do not weaken global quota (SOURCE + TEST).
+Client traffic enters through the **sidecar** (`:9090`). On each request, the sidecar queries the central **limiter** (`:8080`) via HTTP `GET /check` or `GET /check_hierarchical`. The limiter maintains Lua-atomic quota state in **Redis** — this is the fleet-wide source of truth. The sidecar's in-memory denial cache is a process-local optimization only; it does not weaken global quota, and every request it does not answer makes its own limiter call (C-04) (SOURCE + TEST).
 
 The **Admin API** runs on a separate port `:8082`: runtime overrides, idempotency inspect/purge, circuit reset, audit search. **Prometheus** in the default compose is mapped on host `:9091` (`9091:9090`); it is not a sidecar replica. The scale profile (`docker-compose.scale.yml`) exposes a second sidecar on **`:9092`**, deliberately leaving `:9091` for Prometheus.
 
@@ -19,9 +19,7 @@ flowchart TB
     subgraph Edge["Edge — process-local optimizations"]
         SC[rate-sidecar :9090]
         DC[Denial cache sync.Map]
-        SF[singleflight.Group]
         SC --> DC
-        SC --> SF
     end
 
     subgraph Control["Control plane"]
@@ -75,7 +73,7 @@ flowchart TB
 
 | Component | Binary / image | Host port (default compose) | Responsibility |
 |------|----------------|------------------------------|-------------|
-| **rate-sidecar** | `cmd/sidecar` | **9090** | Client entry, rate check, denial cache, singleflight, idempotency, optional routing |
+| **rate-sidecar** | `cmd/sidecar` | **9090** | Client entry, per-request rate check, denial cache, idempotency, optional routing |
 | **rate-limiter** | `cmd/limiter` | **8080** (hot path), **8082** (admin) | Authoritative quota, circuit guard, audit emit, metrics |
 | **Redis** | `redis:7-alpine` | 6379 (loopback bind) | Quota, circuit breaker, idempotency, routing scores, audit |
 | **demo-backend** | `cmd/demo` | 8081 | Default upstream when routing is disabled |
@@ -95,7 +93,7 @@ flowchart TB
 | **sidecar-b** | **9092** → 9090 | **9091 reserved for Prometheus** — `docker-compose.scale.yml` comment: `# 9091 is Prometheus in base compose` |
 | Prometheus | **9091** | Not sidecar-b |
 
-Both sidecar replicas use the same `RATE_LIMITER_URL=http://limiter:8080` and shared Redis; denial cache / singleflight remain **per process** (SOURCE-PROVEN).
+Both sidecar replicas use the same `RATE_LIMITER_URL=http://limiter:8080` and shared Redis; denial caches remain **per process** (SOURCE-PROVEN).
 
 ### HTTP surfaces (limiter)
 
@@ -114,7 +112,7 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 1. Client → sidecar `:9090`
 2. Sidecar identity resolve (`X-User-ID` or query `user_id` if `ALLOW_QUERY_USER_ID=true`)
 3. Optional idempotency claim (mutating + `Idempotency-Key`)
-4. Denial cache miss → singleflight → limiter HTTP
+4. Denial cache miss → limiter HTTP (one call per request)
 5. Limiter: Redis circuit → Lua quota → audit record
 6. Allowed → reverse proxy upstream or weighted gateway
 
@@ -128,7 +126,6 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 | Redis circuit (`cb:redis`) | **Limiter** | Redis hash | Shared across limiter replicas |
 | Central-limiter circuit (`cb:central-limiter`) | **Sidecar** | Redis hash | Per sidecar fleet, idempotency/routing paths |
 | Denial cache | **Sidecar process** | `sync.Map` | **Not** shared across sidecar replicas |
-| singleflight in-flight | **Sidecar process** | `singleflight.Group` | Process-local collapse only |
 | Idempotency records | **Sidecar + Redis** | scope/key hashes | Shared; fencing tokens |
 | Audit events | **Limiter + Redis** | `audit:event:*`, indexes | Best-effort async append |
 | Routing gateway health | **Sidecar + Redis** | routing store keys | Probe loop per sidecar |
@@ -137,7 +134,7 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 
 | File / Symbol | Responsibility |
 |---------------|----------------|
-| `cmd/sidecar/main.go` — `Sidecar`, `ServeHTTP` | Edge proxy, cache, singleflight, idempotency orchestration |
+| `cmd/sidecar/main.go` — `Sidecar`, `ServeHTTP` | Edge proxy, denial cache, per-request limiter check, idempotency orchestration |
 | `cmd/sidecar/main.go` — `main()` | Port default `9090`, mux `/health`, `/metrics`, `/` |
 | `cmd/limiter/main.go` — `main()` | Redis fail-fast startup, algorithm switch, `/check`, `/check_hierarchical` |
 | `cmd/limiter/config.go` — `LoadConfig` | `PORT=8080`, `ADMIN_PORT=8082` defaults |
@@ -173,7 +170,7 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 
 ## Concurrency
 
-- **Sidecar**: `sync.Map` denial cache; `singleflight.Group` per `cacheKey`; cache sweeper goroutine every 10s (`StartCacheSweeper`).
+- **Sidecar**: `sync.Map` denial cache with an atomic key counter (`storeDenial` / `evictCacheEntry`); no request coalescing; cache sweeper goroutine every 10s (`StartCacheSweeper`).
 - **Limiter**: Stateless HTTP handlers; Redis Lua serializes per-key mutations.
 - **Audit**: Optional async worker pool + bounded queue; full queue → drop + metric (`audit/store.go`).
 - **Override cache**: `sync.Map` + generation stamp; admin write increments `config:generation`.
@@ -192,7 +189,7 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 |------|--------|-------|
 | Denial cache hit skips limiter | TEST-PROVEN | `cmd/sidecar/cache_test.go` — `TestSidecar_DenialCache` |
 | Allowance not served from cache | TEST-PROVEN | `cmd/sidecar/cache_test.go` — `TestSidecar_AllowanceCache` |
-| 100 concurrent → 1 limiter call | TEST-PROVEN | `cmd/sidecar/concurrency_test.go` — `TestSidecar_SingleflightCollapse` |
+| 100 concurrent, K tokens → exactly K allowed | TEST-PROVEN | `cmd/sidecar/concurrency_test.go` — `TestSidecar_ConcurrentRequestsEachSpendAToken` |
 | Redis failure → 503 on `/check` | TEST-PROVEN | `cmd/limiter/redis_failure_test.go` — `TestRedisFailure_Handling` |
 | Scale sidecar-b on 9092, not 9091 | SOURCE-PROVEN | `docker-compose.scale.yml` line 76 |
 | Prometheus on host 9091 | SOURCE-PROVEN | `docker-compose.yml` `9091:9090` |
@@ -201,7 +198,7 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 ## Known Limitations
 
 - Single Redis master in default compose — all subsystems share one process (SOURCE-PROVEN).
-- Sidecar denial cache / singleflight **not cross-replica** — separate per sidecar instance (SOURCE + TEST).
+- Sidecar denial cache **not cross-replica** — separate per sidecar instance (SOURCE + TEST).
 - Hierarchical Lua 4 keys — not Redis Cluster hash-tag safe without redesign (SOURCE-PROVEN).
 - Admin `:8082` binds `0.0.0.0` in dev — production requires network isolation.
 - Dev secrets remain in default compose; `ALLOW_QUERY_USER_ID` is `false` in Compose and Terraform (N-06).

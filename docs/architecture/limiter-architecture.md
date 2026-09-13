@@ -21,11 +21,10 @@ flowchart TB
 
     subgraph Middleware["Per-handler pipeline"]
         AUTH[auth.RequireAPIKey INTERNAL_API_KEY]
-        IDEM[idempotent_replay shortcut]
         CIR[checkRedisCircuit]
         ALG[Algorithm Allow]
         AUD[recordAudit]
-        AUTH --> IDEM --> CIR --> ALG --> AUD
+        AUTH --> CIR --> ALG --> AUD
     end
 
     subgraph Algorithms["internal/limiter"]
@@ -65,29 +64,29 @@ flowchart TB
 |-------|----------------|-------------------|-----------|
 | `token` (default) | `RedisAtomicTokenBucket` | `rate:{userID}` | Continuous refill + deduct |
 | `sliding` | `RedisSlidingWindow` | `sw:{userID}` | Sliding-window log (ZSET of request timestamps); no reset instant |
-| hierarchical (flag) | `HierarchicalLimiter` | `rate:global`, `rate:tenant:*`, `rate:user:*`, `rate:endpoint:*` | All four must allow |
+| hierarchical (flag) | `HierarchicalLimiter` | `rate:global`, `rate:tenant:*`, `rate:user:{tenant}\|{user}`, `rate:endpoint:{tenant}\|{endpoint}` | All four must allow |
 
 Default compose: `ALGORITHM=sliding`, `ENABLE_HIERARCHICAL=true` (`docker-compose.yml`).
 
 ### `/check` handler flow
 
+Every request consumes quota. There is no caller-controlled bypass: the former `?idempotent_replay=true` shortcut was removed (audit C-05); sidecar idempotent replays are served from `claim.lua` before the limiter is called.
+
 1. `identity.ResolveUserID` — `X-User-ID` header or query (`ALLOW_QUERY_USER_ID`)
-2. `?idempotent_replay=true` → synthetic `allowed:true` **without Redis** (trusted shortcut)
-3. `checkRedisCircuit` → `cb:redis` `allow.lua`
-4. `limiterInstance.Allow(ctx, userID)` → token or sliding Lua
-5. `recordRedisCircuit` on error
-6. Response: 200 + JSON, 429 + `Retry-After`, or 503
-7. `recordAudit` — `allowed` / `denied` / `error`
+2. `checkRedisCircuit` → `cb:redis` `allow.lua`
+3. `limiterInstance.Allow(ctx, userID)` → token or sliding Lua
+4. `recordRedisCircuit` on error
+5. Response: 200 + JSON, 429 + `Retry-After`, or 503
+6. `recordAudit` — `allowed` / `denied` / `error`
 
 ### `/check_hierarchical` handler flow
 
 1. Identity + `tenantID` (header/query, default `default`) + `endpoint` query (default `default`)
-2. `idempotent_replay` shortcut with `effectiveHierarchicalLimits` capacities
-3. Redis circuit guard
-4. Keys: `rate:global`, `rate:tenant:{tenant}`, `rate:user:{user}`, `rate:endpoint:{tenant}:{endpoint}`
-5. `effectiveHierarchicalLimits` — env defaults + Redis overrides via `override.Store`
-6. `hierarchicalLimiter.AllowWithParams` — single `hierarchical.lua` EVAL
-7. `remaining` = tightest bucket; audit with `Handler: "hierarchical"`
+2. Redis circuit guard
+3. Keys (`hierarchicalKeys` in `cmd/limiter/check_handlers.go`): `rate:global`, `rate:tenant:{tenant}`, `rate:user:{tenant}|{user}`, `rate:endpoint:{tenant}|{endpoint}`. User and endpoint buckets are tenant-scoped; `|` is the separator because tenant IDs may contain `:` but never `|`.
+4. `effectiveHierarchicalLimits` — env defaults + Redis overrides via `override.Store`
+5. `hierarchicalLimiter.AllowWithParams` — single `hierarchical.lua` EVAL
+6. `remaining` = tightest bucket; audit with `Handler: "hierarchical"`
 
 **Important:** Flat `/check` does **not** use the override store (SOURCE-PROVEN, `docs/limitations.md`).
 
@@ -128,7 +127,7 @@ Default compose: `ALGORITHM=sliding`, `ENABLE_HIERARCHICAL=true` (`docker-compos
 3. **Hierarchical all-or-nothing**: Four keys in one script; partial deduction impossible (`hierarchical.go` comment).
 4. **Circuit before quota**: Open `cb:redis` → 503, Redis quota Lua **does not** run.
 5. **429 only on explicit deny**: Redis error → 503, not 429.
-6. **INTERNAL_API_KEY**: Empty key → dev warning, endpoints unauthenticated (`config.go`).
+6. **INTERNAL_API_KEY**: Empty or dev-placeholder key → startup refused (`validateSecurity` in `config.go`); only `INSECURE_DEV_MODE=true` lets it start, with a loud warning per weak key.
 7. **Audit best-effort**: Async queue full → drop, request path unaffected (`audit/store.go`).
 
 ## Failure Semantics
@@ -198,6 +197,5 @@ Shutdown: admin server + main server 5s drain; audit `Shutdown` if async enabled
 - **Flat path no overrides**: Admin `PUT /admin/limits/user/{id}` merges only on the hierarchical path.
 - **Redis Cluster**: Hierarchical 4-key Lua not atomically safe without hash-tag redesign.
 - **Audit durability**: Async drop on overload/shutdown — no external SIEM outbox (`docs/limitations.md`).
-- **`idempotent_replay=true`**: Quota bypass shortcut — not used in sidecar standard flow; misuse risk if key leaks.
 - **Single Redis**: Default topology — CB + quota + audit share fate.
 - Benchmark throughput numbers are not in this document — see `docs/benchmarks/` (BENCHMARK-PROVEN).

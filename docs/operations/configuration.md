@@ -37,20 +37,23 @@ All binaries are env-driven — same image for local, Docker, and production.
 | `ENABLE_ADMIN_API` | `true` | |
 | `ADMIN_HOST` | `127.0.0.1` | Loopback default. Compose sets `0.0.0.0` for port-map. Terraform keeps loopback and does not expose `:8082` on the instance SG. Binding `0.0.0.0` without TLS logs a warning. |
 | `ADMIN_PORT` | `8082` | |
-| `ADMIN_API_KEY` | `dev-key-change-in-prod` | |
+| `ADMIN_API_KEY` | `dev-key-change-in-prod` | Public placeholder: with `ENABLE_ADMIN_API=true`, startup **refuses** an empty or known dev key unless `INSECURE_DEV_MODE=true` |
 | `OVERRIDE_CACHE_TTL_MS` | `5000` | |
 
 ### Security
 
 | Variable | Default | Notes |
 |----------|---------|-------|
-| `INTERNAL_API_KEY` | `""` | Protects `/check`, `/check_hierarchical` |
+| `INTERNAL_API_KEY` | `""` | **Required.** Protects `/check`, `/check_hierarchical`. Startup refuses an empty or known dev key unless `INSECURE_DEV_MODE=true` |
 | `METRICS_API_KEY` | `""` | Falls back to internal key |
 | `METRICS_REQUIRE_AUTH` | `false` | |
 | `ALLOW_QUERY_USER_ID` | `false` | Dev/demo query param |
 | `STRICT_CONFIG` | `false` | Invalid ints/floats fatal |
-| `STRICT_SECURITY` | `false` | Requires non-empty internal + non-default admin keys |
+| `STRICT_SECURITY` | `false` | Weak keys are refused even without it; `STRICT_SECURITY=true` additionally refuses `INSECURE_DEV_MODE=true` |
+| `INSECURE_DEV_MODE` | `false` | Local development only: start with empty/dev keys and log one `INSECURE_DEV_MODE` warning per weak key. Compose sets it. Never set in production |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | `""` | Both required to enable TLS |
+
+**Startup key gate** (`validateSecurity` in `cmd/limiter/config.go`): the limiter exits with `refusing to start: ...` when `INTERNAL_API_KEY` is empty or a known dev key, or when the admin API is enabled and `ADMIN_API_KEY` is. Known dev keys (one list, `internal/auth/keys.go`): `dev-key-change-in-prod`, `dev-internal-key-change-in-prod`, `change-me-internal-key`, `change-me-admin-key`, `pick-a-strong-internal-key`, `pick-a-strong-admin-key` (the `terraform.tfvars.example` values). `INSECURE_DEV_MODE=true` is the only override. The sidecar applies the same rule to its `INTERNAL_API_KEY` (`validateSidecarSecurity`).
 
 ### Audit (`internal/audit/config.go`)
 
@@ -89,7 +92,8 @@ Limiter always enables Redis circuit breaker at startup. Key vars: `CB_FAILURE_R
 | `RATE_LIMIT` | `10` (header fallback) |
 | `ALLOWED_PATHS` | `""` (empty = all paths) |
 | `ALLOW_QUERY_USER_ID` | `false` |
-| `INTERNAL_API_KEY` | Sent to limiter as `X-Internal-API-Key` |
+| `INTERNAL_API_KEY` | **Required.** Sent to limiter as `X-Internal-API-Key`. Startup refuses an empty or known dev key unless `INSECURE_DEV_MODE=true` |
+| `STRICT_SECURITY` / `INSECURE_DEV_MODE` | Same rules as limiter (both together refuse to start) |
 | `METRICS_REQUIRE_AUTH` / `METRICS_API_KEY` | Same pattern as limiter |
 
 ### Idempotency
@@ -100,7 +104,7 @@ Limiter always enables Redis circuit breaker at startup. Key vars: `CB_FAILURE_R
 | `IDEMPOTENCY_FAIL_OPEN` | `false` |
 | `IDEMPOTENCY_LOCK_TTL_MS` | from `idempotency.DefaultConfig()` |
 | `IDEMPOTENCY_COMPLETED_TTL_MS` | from default |
-| `IDEMPOTENCY_MAX_BODY_BYTES` | from default |
+| `IDEMPOTENCY_MAX_BODY_BYTES` | from default (1 MiB): request limit and largest response body stored; larger responses replay without body (`X-Idempotency-Body-Omitted: true`) |
 | `ENABLE_CIRCUIT_BREAKER` | `true` when idempotency on (set `false` to disable limiter CB) |
 
 ### Routing

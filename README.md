@@ -2,9 +2,9 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A distributed rate limiting platform in Go, Redis, and Lua. It enforces traffic quotas across multiple server instances, supports hierarchical multi-tenant limits, and ships with a sidecar proxy, distributed idempotency (duplicate suppression + fencing — **not** exactly-once), OpenTelemetry tracing (Jaeger), runtime configuration API, Prometheus metrics, load benchmarks, and chaos tests.
+Distributed rate limiting in Go + Redis + Lua. Enforces traffic quotas across multiple instances with hierarchical multi-tenant limits, a sidecar proxy, idempotency (duplicate suppression + fencing, not exactly-once), OpenTelemetry tracing, runtime config API, Prometheus metrics, benchmarks, and chaos tests.
 
-Built to study how production API gateways and SaaS platforms enforce limits at scale — not a single-process token bucket, but something that stays correct across many sidecars under concurrent load.
+This isn't a single-process token bucket. It's designed to stay correct when you have multiple sidecars hitting shared Redis state under concurrent load.
 
 **Engineering docs:** [docs/README.md](docs/README.md) · **Limitations:** [docs/limitations.md](docs/limitations.md) · **Final benchmarks:** [docs/benchmarks/final-benchmark-report.md](docs/benchmarks/final-benchmark-report.md)
 
@@ -64,27 +64,27 @@ This starts the full Docker stack, waits until healthy, generates live traffic, 
 
 ---
 
-## The Problem I Was Solving
+## Problem
 
-Every backend eventually needs rate limiting. The naive approach — a `map[string]int` in your application — works until you deploy a second instance. Then you have two problems:
+A `map[string]int` works until you deploy a second instance. Then:
 
-1. **Race conditions.** Two goroutines on two servers both read `count=9`, both increment to 10, both allow the request. You just served 11 when the limit was 10.
-2. **Split brain.** Each instance has its own counter. A user gets 10 requests per instance, not 10 total.
+1. **Race conditions.** Two servers both read `count=9`, both increment to 10, both allow. 11 requests served on a limit of 10.
+2. **Split brain.** Each instance has its own counter. User gets 10 per instance, not 10 total.
 
-I needed a limiter that:
+Goals:
 
-- Works across multiple processes and machines
-- Never loses updates under concurrent load
-- Supports different quota levels (platform, tenant, user, endpoint)
-- Can be deployed without modifying application code
-- Fails predictably when Redis goes down
-- Can be tuned at runtime without redeploying
+- Works across processes and machines
+- No lost updates under concurrent load
+- Multi-level quotas (platform, tenant, user, endpoint)
+- Deployable without changing application code
+- Predictable behavior when Redis is down
+- Runtime-tunable without redeployment
 
 ---
 
 ## Architecture Evolution
 
-This project evolved iteratively through multiple designs—from basic in-memory limiters to a sidecar-proxy and central limiter architecture utilizing atomic Redis Lua evaluations.
+Started with in-memory limiters, evolved to a sidecar + central limiter architecture with atomic Redis Lua scripts.
 
 Read the engineering documentation index: [docs/README.md](docs/README.md)
 
@@ -103,7 +103,6 @@ flowchart TB
     subgraph sidecar_layer["Sidecar Layer"]
         SC["Sidecar Proxy 9090"]
         CACHE["Denial Cache"]
-        SF["Singleflight"]
     end
 
     subgraph limiter_layer["Limiter Layer"]
@@ -122,8 +121,7 @@ flowchart TB
 
     C --> SC
     SC --> CACHE
-    SC --> SF
-    SF -->|check or check_hierarchical| LM
+    SC -->|check or check_hierarchical| LM
     LM --> LUA
     LUA --> RD
     ADM -->|overrides| RD
@@ -171,9 +169,7 @@ Prometheus (`:9091`), Grafana (`:3000`), and `redis-exporter` are included in th
 
 ### Central Limiter (`cmd/limiter/`)
 
-This is the authoritative source of truth for all quota decisions. Sidecars call it over HTTP; they never touch Redis directly.
-
-**What I put here:**
+Authoritative source of truth for quota decisions. Sidecars call it over HTTP and never touch Redis directly.
 
 | File | Purpose |
 |------|---------|
@@ -199,13 +195,9 @@ This is the authoritative source of truth for all quota decisions. Sidecars call
 
 ### Sidecar Proxy (`cmd/sidecar/`)
 
-The sidecar is what clients actually talk to. It handles identity resolution, caching, deduplication, and reverse-proxying to the upstream.
+Client-facing proxy. Handles identity resolution, caching, deduplication, and reverse-proxying.
 
-I chose a separate binary instead of middleware because:
-
-- Any language/framework backend works without importing Go code
-- The sidecar can be deployed, scaled, and restarted independently
-- Cache and singleflight state stays local to each sidecar instance
+Separate binary instead of middleware so any backend works without importing Go, and sidecar instances scale independently.
 
 ### Demo Backend (`cmd/demo-backend/`)
 
@@ -296,13 +288,13 @@ sequenceDiagram
     end
 ```
 
-I deliberately return **503 for infrastructure failures** and **429 for quota exhaustion**. Mixing them would let operators mistake a Redis outage for normal rate limiting.
+**503** for infrastructure failures, **429** for quota exhaustion. Mixing them makes it impossible to tell a Redis outage from normal rate limiting.
 
 ---
 
 ## Rate Limiting Algorithms
 
-I implemented five algorithms. Two are in-memory reference implementations; three are production Redis-backed.
+Five algorithms. Two in-memory reference implementations, three production Redis-backed.
 
 ### Algorithm Selection
 
@@ -360,7 +352,7 @@ flowchart TD
     D -->|no| H["Return allowed=0, remaining=0"]
 ```
 
-**When I use this:** When I want a hard cap — "max 10 requests per 60 seconds." No smoothing, no burst beyond the window.
+Use for hard caps: "max 10 requests per 60 seconds." No smoothing, no burst beyond the window.
 
 Docker default: `CAPACITY=10`, `WINDOW_SEC=60`.
 
@@ -380,7 +372,7 @@ flowchart TD
     D -->|no| G["Return allowed=0"]
 ```
 
-**When I use this:** When I want smooth refill — "10 tokens, refill 1 per second." Allows bursts up to capacity, then steady rate.
+Use for smooth refill: "10 tokens, refill 1 per second." Allows bursts up to capacity, then steady rate.
 
 ### 5. Atomic Token Bucket (Production Architecture)
 
@@ -392,7 +384,7 @@ An early naive non-atomic prototype (separate `HGET`/`HSET` commands) suffered f
 
 ## Hierarchical Quota Enforcement
 
-Flat per-user limits are not enough for multi-tenant systems. I built a four-level hierarchy where a request must pass every level to be allowed.
+Four-level hierarchy for multi-tenant systems. A request must pass every level to be allowed.
 
 ### Hierarchy Structure
 
@@ -400,8 +392,8 @@ Flat per-user limits are not enough for multi-tenant systems. I built a four-lev
 flowchart TD
     REQ["Incoming Request"] --> G["Global Bucket (rate:global)"]
     G -->|pass| T["Tenant Bucket (rate:tenant:acme)"]
-    T -->|pass| U["User Bucket (rate:user:alice)"]
-    U -->|pass| E["Endpoint Bucket (rate:endpoint:acme:/api/export)"]
+    T -->|pass| U["User Bucket (rate:user:acme#124;alice)"]
+    U -->|pass| E["Endpoint Bucket (rate:endpoint:acme#124;/api/export)"]
     E -->|pass| OK["ALLOWED"]
     G -->|fail| DENY["DENIED 429"]
     T -->|fail| DENY
@@ -437,16 +429,16 @@ This prevents partial commits — you cannot consume a user token if the tenant 
 |-------|-------------------|----------|-------------|
 | Global | `rate:global` | 1,000,000 | 10,000/sec |
 | Tenant | `rate:tenant:{id}` | 100,000 | 1,000/sec |
-| User | `rate:user:{id}` | 100 | 1/sec |
-| Endpoint | `rate:endpoint:{tenant}:{path}` | 10 | 0.5/sec |
+| User | `rate:user:{tenant}\|{id}` | 100 | 1/sec |
+| Endpoint | `rate:endpoint:{tenant}\|{path}` | 10 | 0.5/sec |
+
+User and endpoint buckets are scoped to the tenant, so the same user ID in two tenants never shares quota. The separator is `|` because tenant IDs may contain `:` but never `|`.
 
 Enable with `USE_HIERARCHICAL=true` on the sidecar (calls `/check_hierarchical`) or `ENABLE_HIERARCHICAL=true` on the limiter.
 
 ---
 
 ## Sidecar Proxy
-
-The sidecar is the most opinionated part of the design. Here is what I built and why.
 
 ### Denial-Only Cache
 
@@ -461,25 +453,25 @@ flowchart TD
     STORE_DENY --> SERVE429
 ```
 
-I only cache denials because:
+Only denials are cached because:
 
-- Denials are stable — if you are over quota, you stay over quota for a few seconds
-- Allowances are not stable — caching "allowed" would let users bypass quota entirely
-- Under abuse (millions of 429s), caching denials protects Redis from repeated identical checks
+- Denials are stable: over quota stays over quota for a few seconds
+- Caching "allowed" would let users bypass quota entirely
+- Under abuse (millions of 429s), this protects Redis from repeated identical checks
 
 Default cache TTL: **30 ms** (`CACHE_TTL_MS` on the sidecar). Short by design — reduces abuse bursts without masking quota recovery.
 
-### Singleflight Deduplication
+### One Limiter Call per Request
 
-When 100 goroutines hit the sidecar for the same user simultaneously, without singleflight that is 100 Redis round-trips. With `golang.org/x/sync/singleflight`, they collapse into one:
+Every request the denial cache does not answer makes its own limiter call. Concurrent requests for the same user are never merged, because sharing one result would let N requests through on a single token (audit finding C-04, which is why singleflight was removed):
 
 ```
-100 concurrent requests for user "alice"
-  → 1 limiter call
-  → 99 waiters share the result
+100 concurrent requests for user "alice", 5 tokens left
+  → 100 limiter calls
+  → 5 forwarded upstream, 95 get 429
 ```
 
-This matters under flash traffic and hot-key scenarios.
+Each call uses its own request context, bounded by the limiter HTTP client timeout (`SIDECAR_LIMITER_HTTP_TIMEOUT_MS`, default 1500 ms), so one client disconnecting never fails another request.
 
 ### Path Allowlist
 
@@ -489,9 +481,9 @@ When `ALLOWED_PATHS` is unset, all paths are proxied (with a startup warning). W
 
 ## Idempotency Layer
 
-Stripe-style idempotency on the sidecar: **duplicate suppression**, **cached replay**, and **fencing tokens**. State lives in Redis; every claim runs through atomic Lua.
+Stripe-style idempotency: duplicate suppression, cached replay, and fencing tokens. State in Redis, claims via atomic Lua.
 
-**Guarantee:** at-least-once upstream side effects are still possible if a worker crashes after upstream success but before `Complete` and the lease is reclaimed. This is **not** exactly-once execution — see [docs/limitations.md](docs/limitations.md).
+**Not exactly-once.** If a worker crashes after upstream success but before `Complete`, the lease can be reclaimed and the upstream re-executed. See [docs/limitations.md](docs/limitations.md).
 
 ### Why Sidecar, Not the App?
 
@@ -562,8 +554,13 @@ Content-Type: application/json
 | Duplicate (completed) | cached status | `replayed` | No | No |
 | In progress | `409 Conflict` | `in_progress` | No | No |
 | Same key, different body | `422` | `hash_mismatch` | No | No |
+| Duplicate, original body > `IDEMPOTENCY_MAX_BODY_BYTES` | cached status | `replayed` + `X-Idempotency-Body-Omitted: true` | No | No |
 
 Request bodies are fingerprinted with `SHA256(method + path + sorted_query + body)` so a key cannot be reused with a different payload (including differing query strings).
+
+Responses larger than `IDEMPOTENCY_MAX_BODY_BYTES` (default 1 MB) are streamed to the client in full, but only status and headers are stored: a retry replays them with an empty body and `X-Idempotency-Body-Omitted: true` instead of calling the upstream again. The sidecar buffers at most that many bytes per response.
+
+Saving the result (`complete`/`fail`) runs on a context detached from the client, with 3 attempts and backoff inside a 1 s budget. If it still fails, the sidecar logs `idempotency persist failed` at error level (scope and request ID, never the body) and increments `idempotency_persist_failures_total{op}`. Alert on that metric: the key stays `processing` until the lock TTL expires, after which a retry can run the upstream again.
 
 ### Fencing Tokens (Lease Safety)
 
@@ -592,6 +589,7 @@ scope = SHA256(tenant|user)[:32]
 | `http_status` | Cached response code |
 | `resp_headers` | JSON (whitelisted headers only) |
 | `lock_until` | Processing lease deadline (ms) |
+| `body_ref` | `inline` \| `external` (body STRING) \| `omitted` (body over the limit, not stored) |
 
 | TTL Phase | Default | Purpose |
 |-----------|---------|---------|
@@ -653,6 +651,7 @@ curl http://localhost:8081/api/orders/count
 | `IDEMPOTENCY_LOCK_TTL_MS` | `60000` | Processing lease |
 | `IDEMPOTENCY_COMPLETED_TTL_MS` | `86400000` | 24h retention |
 | `IDEMPOTENCY_FAIL_OPEN` | `false` | Redis down → proceed without dedup |
+| `IDEMPOTENCY_MAX_BODY_BYTES` | `1048576` | Request body limit and largest response body stored for replay |
 
 Docker Compose enables idempotency by default on the sidecar.
 
@@ -662,7 +661,7 @@ See [docs/architecture/idempotency-architecture.md](docs/architecture/idempotenc
 
 ## Distributed Circuit Breaker
 
-Production-grade three-state circuit breaker protecting Redis, the central limiter, and payment gateways. State is shared in Redis so every sidecar and limiter instance sees the same health picture.
+Three-state circuit breaker protecting Redis, the central limiter, and payment gateways. State shared in Redis so all instances see the same health picture.
 
 ```mermaid
 stateDiagram-v2
@@ -1173,21 +1172,25 @@ flowchart LR
 
 | Control | Env Variable | Default | Purpose |
 |---------|-------------|---------|---------|
-| Internal API key | `INTERNAL_API_KEY` | empty (dev warning) | Protects `/check` endpoints |
-| Admin API key | `ADMIN_API_KEY` | `dev-key-change-in-prod` | Protects override CRUD |
+| Internal API key | `INTERNAL_API_KEY` | empty (**refuses to start**) | Protects `/check` endpoints; limiter and sidecar exit if it is empty or a known dev key |
+| Admin API key | `ADMIN_API_KEY` | `dev-key-change-in-prod` (**refused**) | Protects override CRUD; with the admin API enabled, an empty or known dev key refuses to start |
 | Metrics auth | `METRICS_REQUIRE_AUTH` + `METRICS_API_KEY` | `false` / empty | Lock down `/metrics` (`X-API-Key` header when enabled) |
-| Strict security | `STRICT_SECURITY` | `false` | Fail startup without internal key |
+| Strict security | `STRICT_SECURITY` | `false` | Weak keys are refused regardless; also refuses `INSECURE_DEV_MODE=true` |
+| Insecure dev mode | `INSECURE_DEV_MODE` | `false` | **Local dev only.** Start with empty/dev keys and log a warning per weak key. Compose sets it and binds limiter ports to `127.0.0.1` |
 | Query user ID | `ALLOW_QUERY_USER_ID` | `false` | Allow `?user_id=` (dev only) |
 | TLS | `TLS_CERT_FILE`, `TLS_KEY_FILE` | empty | Enable HTTPS |
 
 **Identity resolution:** In this demo, `X-User-ID` is accepted from the client for simplicity. **In production, identity must be derived from verified JWT claims** (or equivalent mTLS/service identity) at an upstream auth gateway — never trust client-supplied user headers on a payment path. Query string `user_id` is opt-in for local testing only and can be spoofed.
+
+User and tenant IDs must be 1–128 bytes (UTF-8) of Unicode letters, digits, combining marks and `- _ . : @ +` (e.g. `alice`, `user-123`, `bob@example.com`, `José`, `राम`). User IDs may also contain `|` so IdP subjects such as `auth0|5f7c...` work; tenant IDs may not, because `|` ends the tenant in hierarchical keys. Anything else (spaces, `{`, `}`, `/`, control characters, longer IDs) is rejected with `400` before quota, cache, idempotency or audit state is touched. The same rule applies to `/admin/limits/user/<id>` and `/admin/limits/tenant/<id>`.
 
 ### Production Hardening Checklist
 
 | Concern | Demo behavior | Production expectation |
 |---------|---------------|------------------------|
 | **User identity** | `X-User-ID` header from client | JWT validated upstream; sidecar receives trusted identity |
-| **Admin API (`:8082`)** | Exposed in docker-compose | Bind to internal network only (VPC, loopback, or mesh); never public internet |
+| **Admin API (`:8082`)** | Published on `127.0.0.1` only by docker-compose | Bind to internal network only (VPC, loopback, or mesh); never public internet |
+| **API keys** | Compose uses public dev keys with `INSECURE_DEV_MODE=true` | Unset `INSECURE_DEV_MODE`, set strong random `INTERNAL_API_KEY` / `ADMIN_API_KEY` (startup refuses weak keys) |
 | **Circuit breaker** | Fail-closed on Redis errors | Opt into `CIRCUIT_FAIL_OPEN=true` only in dev |
 | **Gateway routing** | Unknown circuit state → non-selectable | Traffic not routed to nodes with unreadable breaker state |
 
@@ -1210,6 +1213,7 @@ I intentionally kept label cardinality low. No per-user labels — that would OO
 | `rate_limiter_sidecar_cache_misses_total` | Counter | — |
 | `idempotency_claims_total` | Counter | `result` (claimed, replay, in_progress, hash_mismatch, failed, error) |
 | `idempotency_completes_total` | Counter | — |
+| `idempotency_persist_failures_total` | Counter | `op` (complete, fail): result not saved after retries |
 | `idempotency_redis_duration_seconds` | Histogram | — |
 | `routing_decisions_total` | Counter | `gateway`, `failover` |
 | `routing_outcomes_total` | Counter | `gateway`, `result` |
@@ -1379,7 +1383,7 @@ python benchmarks/scripts/parse-k6-stream.py benchmarks/results/a1de9ec-final/ra
 |----------|----------|
 | Multi-sidecar quota (cap=10) | 60 concurrent → **10 allowed / 50 denied** (RUNTIME) |
 | Idempotency concurrent duplicates | 40 parallel → **1×200, 39×409** (RUNTIME) |
-| Singleflight | 100 concurrent → **1 limiter call** (TEST) |
+| Per-request admission (C-04) | 100 concurrent, K tokens → **exactly K allowed** (TEST) |
 | CB half-open probe bound | ≤ `HalfOpenMaxProbes` (TEST + RUNTIME) |
 
 See [docs/benchmarks/reproducibility.md](docs/benchmarks/reproducibility.md), [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md), and [docs/benchmarks/performance-analysis.md](docs/benchmarks/performance-analysis.md).

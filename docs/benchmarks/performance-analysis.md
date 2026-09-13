@@ -81,7 +81,7 @@ Insights:
 | Sidecar e2e | **4.86 ms** | **11.21 ms** |
 | **Delta** | **~+3.7 ms** | **~+3 ms** |
 
-Overhead sources: extra HTTP hop, denial-cache miss path, singleflight coordination, JSON parse — **not** second Redis quota call on cache hit (denials only cached).
+Overhead sources: extra HTTP hop, denial-cache miss path, singleflight coordination (removed since this run, C-04), JSON parse — **not** second Redis quota call on cache hit (denials only cached).
 
 @ 5000 target sidecar **1504** vs direct sliding **285** — sidecar back-pressure differs but both saturated (p99 hundreds of ms).
 

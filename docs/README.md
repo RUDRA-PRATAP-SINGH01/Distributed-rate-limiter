@@ -40,7 +40,7 @@ flowchart TB
     SC --> J
 ```
 
-Quota enforcement is **Redis-authoritative** and **Lua-atomic**. Sidecar denial cache and singleflight are **process-local optimizations** that must not weaken global quota (SOURCE + TEST).
+Quota enforcement is **Redis-authoritative** and **Lua-atomic**. The sidecar denial cache is a **process-local optimization** that must not weaken global quota; every request it does not answer makes its own limiter call (SOURCE + TEST).
 
 ---
 

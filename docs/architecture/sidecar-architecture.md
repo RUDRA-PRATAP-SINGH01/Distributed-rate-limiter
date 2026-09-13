@@ -2,11 +2,11 @@
 
 ## Purpose
 
-This document describes the internal structure of `cmd/sidecar` — the edge proxy — with emphasis on **denial-only cache**, **singleflight** deduplication, **fail-open** policy, and **health/readiness** semantics. The sidecar is not the source of quota; it delegates to the central limiter and applies only safe process-local optimizations.
+This document describes the internal structure of `cmd/sidecar` — the edge proxy — with emphasis on **denial-only cache**, **per-request admission**, **fail-open** policy, and **health/readiness** semantics. The sidecar is not the source of quota; it delegates to the central limiter and applies only safe process-local optimizations.
 
 ## Executive Summary
 
-The sidecar is the client's single entry point (`PORT` default **9090**). On each proxied request it sends an HTTP GET to the central limiter (`RATE_LIMITER_URL`, typically `http://limiter:8080`) with the internal API key. The **denial cache** (`sync.Map`, TTL `CACHE_TTL_MS`) serves only `Allowed=false` entries — allowances always trigger a fresh limiter check. **singleflight** (`golang.org/x/sync/singleflight`) collapses concurrent misses on the same `cacheKey` into one limiter round-trip. **FAIL_OPEN** default `false`: limiter/Redis errors → 503; when `true`, forwards upstream with a warning log. Health: limiter `/health` mandatory; Redis check conditional on idempotency/routing.
+The sidecar is the client's single entry point (`PORT` default **9090**). On each proxied request it sends an HTTP GET to the central limiter (`RATE_LIMITER_URL`, typically `http://limiter:8080`) with the internal API key. The **denial cache** (`sync.Map`, TTL `CACHE_TTL_MS`) serves only `Allowed=false` entries — allowances always trigger a fresh limiter check. Every request the cache does not answer makes **its own** limiter call with its own request context; concurrent requests are never coalesced, since a shared result would admit N requests on one token (C-04). **FAIL_OPEN** default `false`: limiter/Redis errors → 503; when `true`, forwards upstream with a warning log. Health: limiter `/health` mandatory; Redis check conditional on idempotency/routing.
 
 ## Architecture
 
@@ -20,7 +20,6 @@ flowchart TB
         subgraph Optimizations["Process-local optimizations"]
             CK[cacheKey tenant|user|path]
             DC[sync.Map denial cache]
-            SF[singleflight.Group limitFlight]
             SW[Cache sweeper goroutine 10s]
         end
 
@@ -60,7 +59,7 @@ flowchart LR
     B -->|no| N[serveNormal]
     N --> C{Cache hit denied?}
     C -->|yes| D[429 from cache]
-    C -->|no| E[singleflight checkRateLimit]
+    C -->|no| E[checkRateLimit per request]
     E --> F{allowed?}
     F -->|no| G[Store deny + 429]
     F -->|yes| H[forwardRequest]
@@ -76,13 +75,13 @@ Package comment (`cmd/sidecar/main.go` lines 6–7): denials briefly cacheable t
 
 | Event | Action |
 |-------|--------|
-| Cache miss | `metrics.RecordCacheMiss()`, proceed to singleflight |
+| Cache miss | `metrics.RecordCacheMiss()`, this request calls the limiter |
 | Cache hit, `Allowed=false`, not expired | `metrics.RecordCacheHit()`, `writeDenial` — **no limiter call** |
-| Cache hit, `Allowed=true` | Entry **ignored**, limiter consulted |
-| Entry expired | `cache.Delete`, treat as miss |
-| After limiter response | `cache.Store` with `ExpiresAt = now + ttl` (both allow and deny stored, but only deny served) |
+| Cache hit, `Allowed=true` | Entry **ignored**, limiter consulted (allows are never stored) |
+| Entry expired | `evictCacheEntry` (`CompareAndDelete`; decrements `cacheSize` only if it removed the entry), treat as miss |
+| Limiter denies | `storeDenial` with `ExpiresAt = now + ttl`; `cacheSize` grows only for a new key, and a new key is refused once the cap (10,000) is reached |
 
-Default TTL: **30ms** (`CACHE_TTL_MS` env). Sweeper: every **10s** expired entries removed (`StartCacheSweeper`).
+Default TTL: **30ms** (`CACHE_TTL_MS` env). Sweeper: every **10s** expired entries removed (`StartCacheSweeper` → `sweepExpiredDenials` → `evictCacheEntry`). `cacheSize` therefore always equals the number of keys in the map and never goes negative.
 
 ### Cache key
 
@@ -93,12 +92,12 @@ Default TTL: **30ms** (`CACHE_TTL_MS` env). Sweeper: every **10s** expired entri
 
 Tenant default: `default` (`cacheKey` method).
 
-## singleflight
+## Per-request admission (no coalescing)
 
-`limitFlight.Do(cacheKey, func() { return s.checkRateLimit(...) })` ensures concurrent requests sharing the same cache key execute **one** limiter HTTP call; waiters receive shared `limitResult`.
+`serveNormal` calls `s.checkRateLimit(context.WithoutCancel(ctx), r, userID)` once per request that misses the denial cache (detached so a client cancel cannot skip the circuit-breaker `Record` and leak a half-open probe; the limiter HTTP client timeout bounds it). With K tokens left and N concurrent requests, exactly K are forwarded (C-04). `golang.org/x/sync/singleflight` was removed: it shared one allow across all waiters and tied every waiter to the leader request's context (H-12).
 
-- Scope: per process — **not** cross sidecar replica
-- Shared result cached afterward (deny entries then short-circuit)
+- Each call is bounded by the limiter HTTP client timeout (`SIDECAR_LIMITER_HTTP_TIMEOUT_MS`, default 1500ms).
+- A cancelled request aborts only its own limiter call.
 
 ## Fail-open
 
@@ -143,7 +142,6 @@ Sidecar **does not** fail startup if limiter later unhealthy — runtime `/healt
 | State | Storage | Shared across replicas? |
 |-------|---------|-------------------------|
 | Denial cache entries | `Sidecar.cache` (`sync.Map`) | **No** |
-| singleflight in-flight | `Sidecar.limitFlight` | **No** |
 | `httputil.ReverseProxy` | Single instance per sidecar | N/A |
 | Idempotency records | Redis | **Yes** |
 | Routing gateway scores | Redis | **Yes** |
@@ -154,11 +152,12 @@ Sidecar **does not** fail startup if limiter later unhealthy — runtime `/healt
 
 | File / Symbol | Responsibility |
 |---------------|----------------|
-| `cmd/sidecar/main.go` — `Sidecar` struct | `cache`, `limitFlight`, `failOpen`, `ttl`, `useHierarchical` |
-| `cmd/sidecar/main.go` — `serveNormal` | Denial cache read, singleflight, store, forward/deny |
+| `cmd/sidecar/main.go` — `Sidecar` struct | `cache`, `cacheSize`, `failOpen`, `ttl`, `useHierarchical` |
+| `cmd/sidecar/main.go` — `serveNormal` | Denial cache read, per-request limiter call, store denial, forward/deny |
 | `cmd/sidecar/main.go` — `checkRateLimit` | Limiter HTTP, optional `limiterCircuit`, header propagation |
 | `cmd/sidecar/main.go` — `writeDenial`, `writeRateLimitHeaders` | 429 + `X-RateLimit-*`, `Retry-After` |
 | `cmd/sidecar/main.go` — `cacheKey` | Hierarchical vs flat scoping |
+| `cmd/sidecar/main.go` — `storeDenial`, `evictCacheEntry`, `sweepExpiredDenials` | Bounded denial cache; the only code that changes `cacheSize` |
 | `cmd/sidecar/main.go` — `StartCacheSweeper` | Periodic expired entry cleanup |
 | `cmd/sidecar/main.go` — `main()` | Env load, Redis connect, idempotency/routing setup, port 9090 |
 | `cmd/sidecar/health.go` — `evaluateSidecarHealth` | Limiter + conditional Redis readiness |
@@ -178,9 +177,9 @@ Headers forwarded: `X-User-ID`, `X-Tenant-ID` (if present), `X-API-Key` (interna
 
 ## Correctness Invariants
 
-1. **Deny-only serve**: `entry.Allowed == true` in cache never skips limiter (`serveNormal` lines 390–393).
-2. **Store after check**: Cache populated for both outcomes, but only deny short-circuits — allows cannot stale-serve.
-3. **singleflight key = cache key**: Same isolation semantics flat vs hierarchical.
+1. **Deny-only serve**: `entry.Allowed == true` in cache never skips limiter (`serveNormal`).
+2. **Store denials only**: allows are never cached, so they cannot stale-serve.
+3. **One limiter call per admitted request**: no request is forwarded on another request's token (C-04).
 4. **Quota not weakened**: Worst case extra limiter calls (cache miss, allow path); never extra allows from cache.
 5. **Identity in headers to limiter**: `identity.UserIDHeader` — not browser-spoofable query in prod (`ALLOW_QUERY_USER_ID=false` recommended).
 6. **Reverse proxy singleton**: `httputil.NewSingleHostReverseProxy` once — per-request creation would leak goroutines (comment line 71).
@@ -201,10 +200,11 @@ Circuit recording: `checkRateLimit` defer calls `limiterCircuit.Record` with `Cl
 ## Concurrency
 
 - `sync.Map` safe for concurrent cache read/write.
-- `singleflight` deduplicates goroutines per key during in-flight limiter call.
+- No request coalescing: each cache miss makes its own limiter call.
+- `cacheSize` changes only in `storeDenial` (reserve a slot, then `LoadOrStore`) and `evictCacheEntry` (`CompareAndDelete`).
 - Cache sweeper iterates `Range` — may delete while readers load; benign race (re-fetch on miss).
 - Idempotency `Claim` Redis Lua provides cross-goroutine serialization per key.
-- Tests: `TestSidecar_SingleflightCollapse` (100→1), `TestSidecar_ConcurrentDenialCacheMiss`, `TestSidecar_SingleflightKeyIsolation`.
+- Tests: `TestSidecar_ConcurrentRequestsEachSpendAToken` (K tokens → exactly K of 100 allowed), `TestSidecar_ConcurrentBurstAgainstRedisTokenBucket`, `TestSidecar_ConcurrentDenialCacheMiss`, `TestSidecar_ConcurrentUsersEachCallLimiter`, `TestSidecar_DenialCacheCounterUnderChurn`.
 
 ## Operational Behavior
 
@@ -221,7 +221,7 @@ Circuit recording: `checkRateLimit` defer calls `limiterCircuit.Record` with `Cl
 | `ENABLE_ROUTING` | `true` | Weighted gateways + shared Redis |
 | `INTERNAL_API_KEY` | dev placeholder | Limiter auth |
 
-Scale profile: second sidecar **`sidecar-b` on host `:9092`** — denial cache / singleflight **independent** per instance (`docker-compose.scale.yml`).
+Scale profile: second sidecar **`sidecar-b` on host `:9092`** — denial cache **independent** per instance (`docker-compose.scale.yml`).
 
 Metrics: `/metrics` on sidecar; optional `METRICS_REQUIRE_AUTH`. Health/metrics excluded from sidecar `ServeHTTP` proxy path.
 
@@ -231,7 +231,8 @@ Metrics: `/metrics` on sidecar; optional `METRICS_REQUIRE_AUTH`. Health/metrics 
 |------|--------|-------|
 | Cached denial = 0 additional limiter calls | TEST-PROVEN | `cmd/sidecar/cache_test.go` — `TestSidecar_DenialCache` |
 | Allowed cache entry ignored | TEST-PROVEN | `TestSidecar_AllowanceCache` |
-| 100 concurrent → exactly 1 limiter call | TEST-PROVEN | `TestSidecar_SingleflightCollapse` |
+| 100 concurrent, K tokens → exactly K allowed, 100 limiter calls | TEST-PROVEN | `TestSidecar_ConcurrentRequestsEachSpendAToken` |
+| Denial cache counter returns to 0, counts keys not writes | TEST-PROVEN | `TestSidecar_DenialCacheCounterReturnsToZero`, `TestSidecar_StoreDenialCountsKeysNotWrites` |
 | Cache isolation per user | TEST-PROVEN | `TestSidecar_CacheIsolation` |
 | Sweeper removes expired entries | TEST-PROVEN | `TestSidecar_CacheSweeper` |
 | Health 503 when limiter down | TEST-PROVEN | `cmd/sidecar/health_test.go` |
@@ -241,7 +242,7 @@ Metrics: `/metrics` on sidecar; optional `METRICS_REQUIRE_AUTH`. Health/metrics 
 
 ## Known Limitations
 
-- **Process-local cache/singleflight**: Multi-replica deployments may see duplicate limiter calls — correctness OK, optimization partial (SOURCE + TEST + RUNTIME).
+- **Process-local denial cache**: Multi-replica deployments cache denials separately — correctness OK, optimization partial (SOURCE + TEST + RUNTIME).
 - **Short denial TTL** (30ms default): Reduces limiter load under abuse burst, not to zero.
 - **FAIL_OPEN silent risk**: primarily log-based visibility when bypass occurs.
 - **Health does not probe upstream**: Healthy sidecar + dead demo-backend still `/health` 200 if limiter OK.
