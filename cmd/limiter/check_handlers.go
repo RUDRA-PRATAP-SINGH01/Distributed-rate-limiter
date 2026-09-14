@@ -29,7 +29,9 @@ func hierarchicalKeys(tenantID, userID, endpoint string) []string {
 }
 
 // checkHandler serves /check, the flat per-user limiter path. Every request
-// consumes quota; there is no caller-controlled bypass.
+// consumes quota; there is no caller-controlled bypass. A user override for the
+// default tenant (config:user:default|<user>) replaces the flat capacity and,
+// for the token bucket, the refill rate.
 func checkHandler(cfg Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -56,7 +58,20 @@ func checkHandler(cfg Config) http.HandlerFunc {
 			return
 		}
 
-		allowed, remaining, retryAfter, err := allowWithRetryAfter(ctx, limiterInstance, userID)
+		// limits is cfg with the default-tenant user override applied, so the
+		// headers below describe the limits this check actually ran with.
+		limits := cfg
+		var (
+			allowed    bool
+			remaining  int
+			retryAfter time.Duration
+		)
+		if ll, ok := limiterInstance.(LimitsLimiter); ok {
+			limits = effectiveFlatLimits(ctx, cfg, overrideStore, userID)
+			allowed, remaining, retryAfter, err = ll.AllowWithLimits(ctx, userID, limits.Capacity, limits.RefillRate)
+		} else {
+			allowed, remaining, retryAfter, err = allowWithRetryAfter(ctx, limiterInstance, userID)
+		}
 		recordRedisCircuit(ctx, err, start)
 		if err != nil {
 			elapsed := time.Since(start).Seconds()
@@ -83,10 +98,10 @@ func checkHandler(cfg Config) http.HandlerFunc {
 		)
 
 		w.Header().Set("Content-Type", "application/json")
-		setRateLimitHeaders(w, rateLimitLimitHeader(cfg), remaining)
+		setRateLimitHeaders(w, rateLimitLimitHeader(limits), remaining)
 
 		if !allowed {
-			w.Header().Set("Retry-After", retryAfterHeader(cfg, retryAfter))
+			w.Header().Set("Retry-After", retryAfterHeader(limits, retryAfter))
 			w.WriteHeader(http.StatusTooManyRequests)
 			json.NewEncoder(w).Encode(map[string]string{"error": "Too many requests"})
 			telemetry.SetHTTPStatus(span, http.StatusTooManyRequests)
@@ -185,7 +200,7 @@ func hierarchicalCheckHandler(cfg Config) http.HandlerFunc {
 		setRateLimitHeaders(w, effectiveHierarchicalLimitHeader(capacities), remaining)
 
 		if !allowed {
-			w.Header().Set("Retry-After", retryAfterForHierarchical(cfg))
+			w.Header().Set("Retry-After", retryAfterForHierarchical(refillRates))
 			w.WriteHeader(http.StatusTooManyRequests)
 			json.NewEncoder(w).Encode(map[string]string{"error": "Too many requests (hierarchical limit)"})
 			recordAudit(ctx, auditStore, audit.RecordInput{

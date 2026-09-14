@@ -155,7 +155,7 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 2. **Deny-only cache**: On cache hit, the limiter is still called for allowances — only `Allowed=false` entries are served (`serveNormal`, lines 377–394).
 3. **Atomic quota**: All algorithms perform refill + deduct inside Redis `EVAL` — race-free fleet-wide.
 4. **Hierarchical all-or-nothing**: All four levels in one Lua; partial commit impossible (`hierarchical.go` comment).
-5. **Flat `/check` ignores overrides**: Admin overrides merge only on the `/check_hierarchical` path (`docs/limitations.md`, SOURCE-PROVEN).
+5. **Flat `/check` takes the user override only**: it applies the default-tenant user override (`config:user:default|{user}`); global, tenant and endpoint overrides merge only on the `/check_hierarchical` path (`docs/limitations.md`, TEST-PROVEN).
 6. **503 ≠ 429**: Redis/circuit/limiter failure → 503; quota exhausted → 429 — distinct operational semantics.
 
 ## Failure Semantics

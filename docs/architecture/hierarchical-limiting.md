@@ -24,7 +24,7 @@ flowchart TB
 |-------|-----------|----------------|--------------|
 | 0 Global | `rate:global` | `GLOBAL_CAPACITY`, `GLOBAL_REFILL_RATE` | `config:global:default` |
 | 1 Tenant | `rate:tenant:{tenantID}` | `TENANT_*` env | `config:tenant:{tenantID}` |
-| 2 User | `rate:user:{tenantID}\|{userID}` | `USER_*` env | `config:user:{userID}` |
+| 2 User | `rate:user:{tenantID}\|{userID}` | `USER_*` env | `config:user:{tenantID\|userID}` |
 | 3 Endpoint | `rate:endpoint:{tenantID}\|{endpoint}` | `ENDPOINT_*` env | `config:endpoint:{tenant\|endpoint}` |
 
 `tenantID` / `userID` come from headers (`identity` package); endpoint is the query param `?endpoint=/api/v1/foo`.
@@ -40,11 +40,13 @@ rate:user:{tenantID}|{userID}
 rate:endpoint:{tenantID}|{path}
 ```
 
-The same user ID in two tenants does **not** share a user bucket, and two tenants with the same path (`/api/login`) do **not** share an endpoint bucket. `|` is the separator because tenant IDs may contain `:` but never `|` (`identity.ValidateID`), so tenant `a:b` + user `c` and tenant `a` + user `b:c` stay distinct. The endpoint override ID uses the same `tenantID + "|" + endpoint` form (`override.EndpointOverrideID`). The user **override** (`config:user:{userID}`) is still global per user ID, not per tenant. User IDs may contain `|` (`identity.ValidateUserID`); the key stays unambiguous because the first `|` ends the tenant.
+The same user ID in two tenants does **not** share a user bucket, and two tenants with the same path (`/api/login`) do **not** share an endpoint bucket. `|` is the separator because tenant IDs may contain `:` but never `|` (`identity.ValidateID`), so tenant `a:b` + user `c` and tenant `a` + user `b:c` stay distinct. The user and endpoint override IDs use the same `tenantID + "|" + id` form (`override.UserOverrideID`, `override.EndpointOverrideID`), so an override for tenant `acme`'s `alice` never changes tenant `globex`'s `alice`. User IDs may contain `|` (`identity.ValidateUserID`); the key stays unambiguous because the first `|` ends the tenant.
 
 **Upgrade note:** the key change from `rate:user:{userID}` / `rate:endpoint:{path}` to the tenant-scoped form starts every user and endpoint bucket fresh on deploy (old keys expire on their own TTL). While old and new limiter replicas run side by side, each version spends its own bucket, so a user or endpoint can be admitted up to 2x its quota for the rollout window. Use a recreate (stop-then-start) deploy, or keep the rollout short, if that burst matters. The tenant bucket key is unchanged. Flat `/check` token buckets moved from `rate:{userID}` to `rate:flat:{userID}` (a user named `global` or `tenant:acme` used to share the hierarchical bucket), so they also start fresh once.
 
-Admin path example: `POST /admin/limits/endpoint/default%7C%2Fapi%2Fv1%2Fresource`. The path after the prefix is the override ID verbatim, trailing slash included: `.../endpoint/acme%7C%2F` is the override for endpoint `/`, and `/api/` and `/api` are different endpoints.
+**Override upgrade note:** user overrides moved from `config:user:{userID}` (applied to that user in every tenant) to `config:user:{tenantID}|{userID}`. Old keys are **not migrated and are ignored** after the upgrade: there is no way to know which tenant an unscoped override was meant for, and copying it into every tenant would keep the cross-tenant leak. Before deploying, list them (`SCAN 0 MATCH config:user:* COUNT 1000`; a key with no `|` after `config:user:` is legacy), re-apply each one for the tenants it should cover, then delete the old key. `/admin/limits/user/<id>` without a `|` now returns `400`, so old scripts fail loudly instead of writing an override nothing reads.
+
+Admin path examples: `POST /admin/limits/user/acme%7Calice` (tenant `acme`, user `alice`; split on the first `|`, so `acme%7Cauth0%7Cabc` is user `auth0|abc`), `POST /admin/limits/user/default%7Calice` (requests without `X-Tenant-ID`, and flat `/check`), `POST /admin/limits/endpoint/default%7C%2Fapi%2Fv1%2Fresource`. The path after the prefix is the override ID verbatim, trailing slash included: `.../endpoint/acme%7C%2F` is the override for endpoint `/`, and `/api/` and `/api` are different endpoints.
 
 In sidecar hierarchical mode, the denial cache key is also scoped to `tenant + user + path` (`cmd/sidecar/main.go` — `cacheKey`).
 

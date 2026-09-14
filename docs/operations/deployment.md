@@ -99,7 +99,7 @@ Compose publishes the limiter ports `8080` and `8082` on `127.0.0.1` only; the s
 ```bash
 curl http://localhost:8080/health
 curl http://localhost:9090/health
-curl -H "X-API-Key: dev-key-change-in-prod" http://localhost:8082/admin/limits/user/default
+curl -H "X-API-Key: dev-key-change-in-prod" http://localhost:8082/admin/limits/user/default%7Calice
 ```
 
 ## Tradeoffs

@@ -120,7 +120,7 @@ Result snapshot (`a1de9ec`): actual **429 RPS**, p99 **7.28 ms**, 106×200 / 29,
 - **Two replicas proven, not N:** Linear scale throughput not guaranteed (`limitations.md`).
 - **Single Redis master:** All replicas share one serialization point — correct but hot.
 - **Process-local cache not shared:** Two replicas may each hit Redis once on simultaneous deny miss — safe, not over-admitting.
-- **Flat `/check` ignores overrides:** Multi-replica override proofs apply to hierarchical path only.
+- **Flat `/check` takes the user override only:** multi-replica override proofs exercise the hierarchical path; flat `/check` reads the same generation-validated cache for `config:user:default|{user}`.
 
 ## Failure modes
 

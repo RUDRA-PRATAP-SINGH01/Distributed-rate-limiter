@@ -52,6 +52,13 @@ func (rw *RedisSlidingWindow) Allow(ctx context.Context, userID string) (bool, i
 // when the script cannot determine one — callers must treat zero as "no hint"
 // and fall back to their own estimate rather than retrying immediately.
 func (rw *RedisSlidingWindow) AllowWithRetryAfter(ctx context.Context, userID string) (bool, int, time.Duration, error) {
+	return rw.AllowWithLimits(ctx, userID, rw.limit, 0)
+}
+
+// AllowWithLimits is AllowWithRetryAfter with this call's request limit (a
+// runtime override) instead of the configured one. A sliding log has no refill
+// rate, so refillRate is ignored and the window length stays as configured.
+func (rw *RedisSlidingWindow) AllowWithLimits(ctx context.Context, userID string, limit int, _ float64) (bool, int, time.Duration, error) {
 	key := fmt.Sprintf("sw:%s", userID)
 	now := time.Now().UnixMilli()
 	windowStart := now - rw.window.Milliseconds()
@@ -69,7 +76,7 @@ func (rw *RedisSlidingWindow) AllowWithRetryAfter(ctx context.Context, userID st
 	result, err := rw.script.Run(ctx, rw.rdb, []string{key},
 		now,
 		windowStart,
-		rw.limit,
+		limit,
 		expireSec,
 		member,
 	).Result()

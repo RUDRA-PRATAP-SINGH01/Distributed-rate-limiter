@@ -47,6 +47,7 @@ Two binaries share Redis: `cmd/limiter` (HTTP `/check` and `/check_hierarchical`
 | Admin override IDs + body cap | `/admin/limits/<level>/<id>` no longer trims a trailing `/`, so the root-endpoint override `acme\|/` can be set, read and deleted, and `alice/` / `acme/` on user/tenant routes fail ID validation (400) instead of silently meaning `alice` / `acme`. Admin JSON bodies (limits and routing gateways) go through `decodeAdminJSON`: `http.MaxBytesReader` at 64 KiB, `413` on overflow with nothing written | `cmd/limiter/admin_api.go` `registerLimitRoutes`/`decodeAdminJSON`, `cmd/limiter/admin_routing.go`, `TestAdminAPI_RootEndpointOverrideRoundTrip`, `TestAdminAPI_OversizedBodyRejected`, `TestAdminAPI_InvalidOverrideIDRejected` |
 | Audit queue-full drop | Async `Record` returns right after `RecordAuditDropped()` when the queue is full; it no longer runs `append.lua` inline on the request path, so `audit_dropped_total` counts real losses and bursts add no Redis latency | `internal/audit/store.go` `Record`, `TestRecord_QueueFullDropsWithoutRedisWrite` |
 | Override cache round trips | `/check_hierarchical` no longer does `GET config:generation` + one `HGETALL` per level on every request. Misses ("no override") are cached like hits, and `config:generation` is polled by a background goroutine every 1 s (`override.GenerationRefreshInterval`, constant; started/stopped in `cmd/limiter/main.go`), so a warm check makes 0 override round trips. Entries carry the generation they were read under (an admin write on this replica invalidates its whole cache at once, even when other replicas wrote in between); other replicas see a write within 1 s; Redis errors on lookup fall back to defaults and are not cached; each tick sweeps expired entries | `internal/override/override.go` `StartGenerationRefresh`/`getOverride`, `cmd/limiter/admin_api.go` `effectiveHierarchicalLimits`, `TestEffectiveHierarchicalLimits_WarmCacheNoRedis`, `TestOverrideMissIsCached`, `TestOverrideRefreshLoopPicksUpOtherReplicaWrites`, `TestOverrideLocalWriteDropsOtherReplicasStaleEntries`, `TestOverrideRedisErrorIsNotCachedAsMiss` |
+| Tenant-scoped user overrides + effective limits | User overrides are keyed `config:user:{tenant}\|{user}` (`override.UserOverrideID`), so an override for one tenant's user no longer applies to the same user ID in every tenant. Admin route is `/admin/limits/user/<tenant>\|<user>` (split on the first `\|`; tenant via `ValidateID`, user via `ValidateUserID`); a bare `<user>` is `400`. Hierarchical `Retry-After` is computed from the merged (overridden) refill rates. Flat `/check` applies the `default` tenant's user override: token bucket takes capacity + refill rate, sliding window takes capacity only (window stays `WINDOW_SEC`). **Upgrade:** legacy `config:user:{user}` keys are ignored, not migrated; re-apply them per tenant (`docs/architecture/hierarchical-limiting.md`) | `internal/override/override.go`, `cmd/limiter/admin_api.go` `validateOverrideID`/`effectiveFlatLimits`, `cmd/limiter/check_handlers.go`, `TestUserOverrideIsTenantScoped`, `TestHierarchicalHandler_UserOverrideIsolatedPerTenant`, `TestHierarchicalHandler_RetryAfterUsesOverriddenRate`, `TestCheckHandler_HonoursDefaultTenantUserOverride`, `TestCheckHandler_SlidingWindowHonoursUserOverride`, `TestAdminAPI_InvalidOverrideIDRejected` |
 | H-03 | Deleted un-synchronized `RedisTokenBucket` prototype; production strictly uses `RedisAtomicTokenBucket` | `internal/limiter/redis_atomic_token_bucket.go` |
 | H-05 | Rate-limit 429 denials and transient 503s expire with transient `LockTTL` instead of poisoning idempotency keys with 24h `CompletedTTL`; `claim.lua` reclaims expired failures | `internal/idempotency/lua/claim.lua`, `internal/idempotency/store.go`, `cmd/sidecar/main.go` |
 | H-06 | Strict path allowlist: `path.Clean` then exact match or `prefix+"/"`; `ALLOWED_PATHS=/` remains match-all | `cmd/sidecar/main.go`, `cmd/sidecar/sidecar_test.go` |
@@ -335,7 +336,7 @@ These IDs were not in the original C/H/M register. **`N-01`–`N-07` are closed*
 | N-13 | Medium | **Fixed** | Idempotent Fail/Complete and limiter checks now run on detached contexts (closed with C-06) |
 | N-14 | Medium | Open | Audit tenant ZSET has no ZCARD cap (user index capped at 1000) |
 | N-15 | Medium | **Partly fixed** | User IDs now validated by `ResolveUserID` (400 on bad charset/length); `endpoint` query string still unsanitized |
-| N-16 | Medium | Open | Hierarchical `Retry-After` is `1/min(refill)` not a measured wait |
+| N-16 | Medium | Open | Hierarchical `Retry-After` is `1/min(effective refill)` (overrides now included), still not a measured wait |
 | N-17 | Medium | Open | CI `redis-integration` skips `cmd/limiter` and `cmd/sidecar` |
 | N-18 | High | **Fixed** | Hierarchical user bucket `rate:user:{user}` was shared across tenants; now `rate:user:{tenant}\|{user}`. Flat token buckets moved to `rate:flat:{user}` so the user IDs `global` / `tenant:<t>` no longer alias hierarchical buckets (`TestFlatBucket_DoesNotShareHierarchicalKeys`) |
 
@@ -543,7 +544,7 @@ High-cardinality tenants → Redis memory ≈ distinct_tenants × index overhead
 
 **Files:** `internal/identity/user.go` `ResolveUserID` (no `ValidateID`); `cmd/limiter/main.go` hierarchical `userKey` / `endpointKey` ~320–322 (`endpoint := r.URL.Query().Get("endpoint")`); audit `RecordInput.UserID`; sidecar cache key `userID` + path.
 
-**Status:** user part **resolved** — `ResolveUserID` now calls `ValidateID` (max 128, Unicode letters/digits plus `-_.:@+`), so `{`/`}`/`|`/`/`/whitespace/control-char or oversized user IDs get 400 on the sidecar, `/check`, `/check_hierarchical` and the user/tenant override admin routes before any Redis write. The endpoint part below is still open, and rotating *valid* IDs still mints fresh buckets (C-01).
+**Status:** user part **resolved** — `ResolveUserID` now calls `ValidateUserID` (max 128, Unicode letters/digits plus `-_.:@+`, and `|` for IdP subjects), so `{`/`}`/`/`/whitespace/control-char or oversized user IDs get 400 on the sidecar, `/check`, `/check_hierarchical` and the user/tenant override admin routes (user route `<tenant>|<user>`: tenant half via `ValidateID`, user half via `ValidateUserID`) before any Redis write. The endpoint part below is still open, and rotating *valid* IDs still mints fresh buckets (C-01).
 
 **What the code did before (users) / still does (endpoint):** tenants go through `ValidateID`; users did not. Endpoint is a raw query string (paths can be long, include `..`, spaces, Unicode). Those strings are interpolated into `rate:user:%s|%s` (tenant\|user, N-18), `rate:endpoint:%s|%s`, `audit:{audit}:idx:user:%s`.
 
@@ -566,18 +567,18 @@ High-cardinality tenants → Redis memory ≈ distinct_tenants × index overhead
 
 ### N-16 — hierarchical `Retry-After` is a config estimate, not the blocking wait (Medium, Correctness)
 
-**Files:** `cmd/limiter/main.go` denial path ~364 `retryAfterForHierarchical(cfg)`; `cmd/limiter/ratelimit_http.go` ~41–58; `internal/limiter/lua/hierarchical.lua` returns `{allowed, remaining}` only (~96). Flat token/sliding paths use measured `retry_after` (`M-04`, `retryAfterHeader`).
+**Files:** `cmd/limiter/check_handlers.go` denial path `retryAfterForHierarchical(refillRates)`; `cmd/limiter/ratelimit_http.go` ~41–58; `internal/limiter/lua/hierarchical.lua` returns `{allowed, remaining}` only (~96). Flat token/sliding paths use measured `retry_after` (`M-04`, `retryAfterHeader`).
 
 **What the code does today**
 
 ```go
-func retryAfterForHierarchical(cfg Config) string {
-    minRate := min(Endpoint, User, Tenant, Global refill)
+func retryAfterForHierarchical(refillRates []float64) string {
+    minRate := min(refillRates) // effective rates, overrides merged
     seconds := ceil(1.0 / minRate)
 }
 ```
 
-That is “time to refill one token at the slowest **configured** rate”, not “when the bucket that actually blocked this request will allow again” (overrides, remaining=0 on tenant vs endpoint, Lua TIME).
+That is “time to refill one token at the slowest **effective** rate”, not “when the bucket that actually blocked this request will allow again” (remaining=0 on tenant vs endpoint, Lua TIME). Overrides are now included (`TestHierarchicalHandler_RetryAfterUsesOverriddenRate`); the measured wait is still open.
 
 **Why it breaks production**
 

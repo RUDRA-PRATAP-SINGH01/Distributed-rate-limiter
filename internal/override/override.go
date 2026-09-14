@@ -65,8 +65,8 @@ func (s *Store) GetGlobalOverride(ctx context.Context) (Config, bool) {
 	return s.getOverride(ctx, "global", "default")
 }
 
-func (s *Store) GetUserOverride(ctx context.Context, userID string) (Config, bool) {
-	return s.getOverride(ctx, "user", userID)
+func (s *Store) GetUserOverride(ctx context.Context, tenantID, userID string) (Config, bool) {
+	return s.getOverride(ctx, "user", UserOverrideID(tenantID, userID))
 }
 
 func (s *Store) GetTenantOverride(ctx context.Context, tenantID string) (Config, bool) {
@@ -75,6 +75,14 @@ func (s *Store) GetTenantOverride(ctx context.Context, tenantID string) (Config,
 
 func (s *Store) GetEndpointOverride(ctx context.Context, tenantID, endpoint string) (Config, bool) {
 	return s.getOverride(ctx, "endpoint", EndpointOverrideID(tenantID, endpoint))
+}
+
+// UserOverrideID scopes user limits per tenant, like the user bucket
+// rate:user:<tenant>|<user>: an override for one tenant's alice never changes
+// another tenant's alice. The first '|' ends the tenant, which cannot contain
+// one; the user ID may.
+func UserOverrideID(tenantID, userID string) string {
+	return tenantID + "|" + userID
 }
 
 // EndpointOverrideID scopes endpoint limits per tenant — two tenants can share a path

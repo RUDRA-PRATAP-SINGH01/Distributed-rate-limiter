@@ -88,7 +88,7 @@ Every request consumes quota. There is no caller-controlled bypass: the former `
 5. `hierarchicalLimiter.AllowWithParams` — single `hierarchical.lua` EVAL
 6. `remaining` = tightest bucket; audit with `Handler: "hierarchical"`
 
-**Important:** Flat `/check` does **not** use the override store (SOURCE-PROVEN, `docs/limitations.md`).
+**Important:** Flat `/check` reads only the default-tenant user override (`config:user:default|{user}`, `effectiveFlatLimits`); global, tenant and endpoint overrides are hierarchical-only (TEST-PROVEN, `docs/limitations.md`).
 
 ## State Ownership
 
@@ -97,8 +97,8 @@ Every request consumes quota. There is no caller-controlled bypass: the former `
 | Flat token bucket | `rate:{userID}` hash | `token_bucket.lua` | `/check` |
 | Sliding window | `sw:{userID}` ZSET | `sliding_window.lua` | `/check` |
 | Hierarchical buckets | 4× `rate:*` hashes | `hierarchical.lua` | `/check_hierarchical` |
-| Runtime overrides | override Redis keys + `config:generation` | Admin API `:8082` | `effectiveHierarchicalLimits` |
-| Override local cache (hits and misses) | `sync.Map` in limiter process | lookups; flushed by `RefreshGeneration` (1 s background poll) | hierarchical path only |
+| Runtime overrides | override Redis keys + `config:generation` | Admin API `:8082` | `effectiveHierarchicalLimits`, `effectiveFlatLimits` (user only) |
+| Override local cache (hits and misses) | `sync.Map` in limiter process | lookups; flushed by `RefreshGeneration` (1 s background poll) | hierarchical path; flat `/check` user lookup |
 | Redis circuit | `cb:redis` hash | `record.lua` / `allow.lua` | `checkRedisCircuit` |
 | Audit events | `audit:event:{id}` + secondary indexes | `audit.append.lua` | Admin `/admin/audit` |
 
@@ -185,7 +185,7 @@ Shutdown: admin server + main server 5s drain; audit `Shutdown` if async enabled
 |------|--------|-------|
 | Redis down → 503 on `/check` | TEST-PROVEN | `cmd/limiter/redis_failure_test.go` |
 | Hierarchical four-key evaluation | SOURCE-PROVEN | `main.go` lines 287–303 |
-| `/check` ignores overrides | SOURCE-PROVEN | `docs/limitations.md` |
+| `/check` applies only the default-tenant user override | TEST-PROVEN | `override_scope_test.go` |
 | Token bucket Lua key `rate:{userID}` | SOURCE-PROVEN | `redis_atomic_token_bucket.go:39` |
 | Sliding window key `sw:{userID}` | SOURCE-PROVEN | `redis_sliding_window.go:38` |
 | Circuit target `redis` | SOURCE-PROVEN | `circuitbreaker/types.go` |
@@ -194,7 +194,7 @@ Shutdown: admin server + main server 5s drain; audit `Shutdown` if async enabled
 
 ## Known Limitations
 
-- **Flat path no overrides**: Admin `PUT /admin/limits/user/{id}` merges only on the hierarchical path.
+- **Flat path overrides are user-only**: flat `/check` applies only the default-tenant user override (`POST /admin/limits/user/default%7C{user}`); global, tenant and endpoint overrides apply on the hierarchical path only. The sliding window takes the override capacity as its limit and ignores `refill_rate` (the window stays `WINDOW_SEC`).
 - **Redis Cluster**: Hierarchical 4-key Lua not atomically safe without hash-tag redesign.
 - **Audit durability**: Async drop on overload/shutdown — no external SIEM outbox (`docs/limitations.md`).
 - **Single Redis**: Default topology — CB + quota + audit share fate.

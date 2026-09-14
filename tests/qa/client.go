@@ -96,9 +96,9 @@ func (c *Client) SidecarProxy(ctx context.Context, userID string) (Response, err
 	})
 }
 
-// AdminUnauth calls GET /admin/limits/user/:id with no key.
+// AdminUnauth calls GET /admin/limits/user/<tenant>|<user> with no key.
 func (c *Client) AdminUnauth(ctx context.Context) (Response, error) {
-	return c.get(ctx, strings.TrimRight(c.AdminURL, "/")+"/admin/limits/user/sanity-probe", nil)
+	return c.get(ctx, strings.TrimRight(c.AdminURL, "/")+"/admin/limits/user/default%7Csanity-probe", nil)
 }
 
 // UniqueUser returns a collision-resistant identity for a live Redis.

@@ -17,9 +17,9 @@ func TestAdmin_Authentication(t *testing.T) {
 		path   string
 		body   string
 	}{
-		{http.MethodGet, "/admin/limits/user/alice", ""},
-		{http.MethodPost, "/admin/limits/user/alice", `{"capacity":20}`},
-		{http.MethodDelete, "/admin/limits/user/alice", ""},
+		{http.MethodGet, "/admin/limits/user/acme%7Calice", ""},
+		{http.MethodPost, "/admin/limits/user/acme%7Calice", `{"capacity":20}`},
+		{http.MethodDelete, "/admin/limits/user/acme%7Calice", ""},
 		{http.MethodGet, "/admin/limits/global/", ""},
 		{http.MethodPost, "/admin/limits/global/", `{"capacity":50}`},
 

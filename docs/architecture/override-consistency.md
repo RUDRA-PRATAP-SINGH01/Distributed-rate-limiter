@@ -19,13 +19,13 @@ sequenceDiagram
   participant L1 as Limiter replica A
   participant L2 as Limiter replica B
 
-  Admin->>Redis: PIPELINE HSET config:user:alice + INCR config:generation
+  Admin->>Redis: PIPELINE HSET config:user:acme|alice + INCR config:generation
   Note over L1,L2: No pub/sub message
 
   L2->>Redis: GET config:generation (background poll, every 1 s)
   Redis-->>L2: gen=42
   L2->>L2: gen changed → sync.Map Range+Delete (full cache flush)
-  L2->>Redis: HGETALL config:user:alice (next /check_hierarchical, cache miss)
+  L2->>Redis: HGETALL config:user:acme|alice (next /check_hierarchical, cache miss)
   Redis-->>L2: new capacity
 ```
 
@@ -36,7 +36,7 @@ sequenceDiagram
 | `config:{level}:{id}` | `SetOverride` / `DeleteOverride` |
 | `config:generation` | Atomic `INCR` in same pipeline |
 
-Levels: `global`, `tenant`, `user`, `endpoint` (endpoint id = `tenant|path`).
+Levels: `global`, `tenant`, `user`, `endpoint` (user id = `tenant|user`, endpoint id = `tenant|path`; the first `|` ends the tenant).
 
 ---
 
@@ -56,7 +56,7 @@ func (s *Store) RefreshGeneration(ctx context.Context) {
 
 ### Local cache (`sync.Map`)
 
-- Key: full Redis key (`config:user:alice`)
+- Key: full Redis key (`config:user:acme|alice`)
 - Value: `{cfg, found, gen, expiry}` — **misses are cached too** (`found=false`), so levels without an override cost no `HGETALL`; TTL `OVERRIDE_CACHE_TTL_MS` (default **5000 ms**)
 - An entry is used only while its `gen` equals the local generation; a lookup that raced a generation change is ignored
 - Generation bump → **entire cache flushed** (not per-key selective)
@@ -79,13 +79,14 @@ Trade-off: another replica's write can take up to one refresh interval (1 s) to 
 
 ---
 
-## Hierarchical only
+## Where overrides apply
 
 | Path | Overrides applied? |
 |------|-------------------|
-| `/check_hierarchical` | **Yes** — `effectiveHierarchicalLimits` |
-| Flat `/check` (sliding/token) | **No** — static env `CAPACITY` / `WINDOW_SEC` only |
-| Sidecar flat mode | No override merge |
+| `/check_hierarchical` | **Yes** — all four levels, `effectiveHierarchicalLimits`; `Retry-After` uses the merged refill rates |
+| Flat `/check` (token) | **User only** — `config:user:default|<user>` replaces `CAPACITY` and `REFILL_RATE` (`effectiveFlatLimits`); `X-RateLimit-Limit` and the fallback `Retry-After` follow it |
+| Flat `/check` (sliding) | **User only** — the override capacity is the per-window limit; `refill_rate` is ignored and the window stays `WINDOW_SEC` |
+| Sidecar flat mode | Limiter side merge (as flat `/check`) |
 | Sidecar hierarchical mode | Limiter side merge |
 
 Admin API `:8082` (`cmd/limiter/admin_api.go`) — `X-API-Key: ADMIN_API_KEY`.

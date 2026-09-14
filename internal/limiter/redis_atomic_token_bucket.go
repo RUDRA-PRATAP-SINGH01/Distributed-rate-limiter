@@ -45,13 +45,22 @@ func NewRedisAtomicTokenBucket(rdb redis.UniversalClient, capacity int, refillRa
 }
 
 func (tb *RedisAtomicTokenBucket) Allow(ctx context.Context, userID string) (bool, int, error) {
+	allowed, remaining, _, err := tb.AllowWithLimits(ctx, userID, tb.capacity, tb.refillRate)
+	return allowed, remaining, err
+}
+
+// AllowWithLimits is Allow with this call's capacity and refill rate (a runtime
+// override) instead of the configured ones; the Lua script already takes both
+// per call. The token bucket has no measured wait, so retryAfter is always 0
+// ("no hint").
+func (tb *RedisAtomicTokenBucket) AllowWithLimits(ctx context.Context, userID string, capacity int, refillRate float64) (bool, int, time.Duration, error) {
 	key := flatBucketKey(userID)
 	now := time.Now().UnixMilli()
 
 	start := time.Now()
 	result, err := tb.script.Run(ctx, tb.rdb, []string{key},
-		tb.capacity,
-		tb.refillRate,
+		capacity,
+		refillRate,
 		now,
 		1, // one request consumes one token
 	).Result()
@@ -64,7 +73,7 @@ func (tb *RedisAtomicTokenBucket) Allow(ctx context.Context, userID string) (boo
 			"algorithm", "token_bucket",
 			"error", err,
 		)
-		return false, 0, err
+		return false, 0, 0, err
 	}
 
 	values, ok := result.([]interface{})
@@ -74,11 +83,11 @@ func (tb *RedisAtomicTokenBucket) Allow(ctx context.Context, userID string) (boo
 			"operation", "redis_lua",
 			"algorithm", "token_bucket",
 		)
-		return false, 0, fmt.Errorf("unexpected lua result")
+		return false, 0, 0, fmt.Errorf("unexpected lua result")
 	}
 
 	allowed := luautil.LuaInt(values[0]) == 1
 	remaining := int(luautil.LuaInt(values[1]))
 
-	return allowed, remaining, nil
+	return allowed, remaining, 0, nil
 }

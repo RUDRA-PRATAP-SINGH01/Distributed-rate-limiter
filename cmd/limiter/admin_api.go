@@ -1,6 +1,7 @@
 // Admin API: runtime override CRUD for hierarchical limits.
 //
-// Overrides are stored in Redis and merged into each /check_hierarchical call.
+// Overrides are stored in Redis and merged into each /check_hierarchical call;
+// default-tenant user overrides also apply to flat /check.
 // This lets ops bump a tenant's quota during an incident without redeploying sidecars.
 package main
 
@@ -106,7 +107,14 @@ func decodeAdminJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 func validateOverrideID(level, id string) error {
 	switch level {
 	case "user":
-		return identity.ValidateUserID(id)
+		tenantID, userID, ok := strings.Cut(id, "|")
+		if !ok {
+			return errors.New(`user override id must be "<tenant>|<user>" (use "default|<user>" for the default tenant and flat /check)`)
+		}
+		if err := identity.ValidateID("tenant id", tenantID); err != nil {
+			return err
+		}
+		return identity.ValidateUserID(userID)
 	case "tenant":
 		return identity.ValidateID("tenant id", id)
 	}
@@ -202,7 +210,8 @@ func getOverrideByLevel(ctx context.Context, store *override.Store, level, id st
 	case "global":
 		return store.GetGlobalOverride(ctx)
 	case "user":
-		return store.GetUserOverride(ctx, id)
+		tenantID, userID, _ := strings.Cut(id, "|")
+		return store.GetUserOverride(ctx, tenantID, userID)
 	case "tenant":
 		return store.GetTenantOverride(ctx, id)
 	case "endpoint":
@@ -229,7 +238,7 @@ func effectiveHierarchicalLimits(ctx context.Context, cfg Config, store *overrid
 		if ov, ok := store.GetTenantOverride(ctx, tenantID); ok {
 			tenantCap, tenantRate = ov.Capacity, ov.RefillRate
 		}
-		if ov, ok := store.GetUserOverride(ctx, userID); ok {
+		if ov, ok := store.GetUserOverride(ctx, tenantID, userID); ok {
 			userCap, userRate = ov.Capacity, ov.RefillRate
 		}
 		if ov, ok := store.GetEndpointOverride(ctx, tenantID, endpoint); ok {
@@ -239,6 +248,21 @@ func effectiveHierarchicalLimits(ctx context.Context, cfg Config, store *overrid
 
 	return []int{globalCap, tenantCap, userCap, endpointCap},
 		[]float64{globalRate, tenantRate, userRate, endpointRate}
+}
+
+// effectiveFlatLimits returns cfg with the user override applied to Capacity
+// and RefillRate for flat /check. Flat checks carry no tenant, so they use the
+// default tenant's override (config:user:default|<user>), the same one that
+// applies to that user on /check_hierarchical without X-Tenant-ID. The sliding
+// window has no refill rate: only the capacity applies, the window stays
+// WINDOW_SEC.
+func effectiveFlatLimits(ctx context.Context, cfg Config, store *override.Store, userID string) Config {
+	if store != nil {
+		if ov, ok := store.GetUserOverride(ctx, identity.DefaultTenant, userID); ok {
+			cfg.Capacity, cfg.RefillRate = ov.Capacity, ov.RefillRate
+		}
+	}
+	return cfg
 }
 
 // X-RateLimit-Limit header shows the tightest capacity across all hierarchical levels

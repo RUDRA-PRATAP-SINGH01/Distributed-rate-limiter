@@ -40,16 +40,14 @@ func retryAfterHeader(cfg Config, measured time.Duration) string {
 
 // retryAfterForHierarchical uses the slowest refill rate across levels.
 // When four buckets stack, the client should wait for the tightest refill curve.
-func retryAfterForHierarchical(cfg Config) string {
-	minRate := cfg.EndpointRefillRate
-	if cfg.UserRefillRate < minRate {
-		minRate = cfg.UserRefillRate
-	}
-	if cfg.TenantRefillRate < minRate {
-		minRate = cfg.TenantRefillRate
-	}
-	if cfg.GlobalRefillRate < minRate {
-		minRate = cfg.GlobalRefillRate
+// refillRates are the effective rates the check ran with (overrides applied),
+// not the static config, so an override that slows a level slows the hint too.
+func retryAfterForHierarchical(refillRates []float64) string {
+	minRate := refillRates[0]
+	for _, rate := range refillRates[1:] {
+		if rate < minRate {
+			minRate = rate
+		}
 	}
 	seconds := int(math.Ceil(1.0 / minRate))
 	if seconds < 1 {

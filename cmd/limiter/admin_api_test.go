@@ -16,7 +16,7 @@ func TestAdminAPI_CRUD(t *testing.T) {
 	defer cleanup()
 
 	// 1. GET non-existent override: should return default values and X-Override-Applied: false
-	reqGet, _ := http.NewRequest(http.MethodGet, fixture.adminURL+"/admin/limits/user/alice", nil)
+	reqGet, _ := http.NewRequest(http.MethodGet, fixture.adminURL+"/admin/limits/user/acme%7Calice", nil)
 	reqGet.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
 	respGet, err := http.DefaultClient.Do(reqGet)
 	if err != nil {
@@ -33,7 +33,7 @@ func TestAdminAPI_CRUD(t *testing.T) {
 
 	// 2. POST valid override: capacity=45, refill_rate=2.5
 	bodyPost := `{"capacity": 45, "refill_rate": 2.5}`
-	reqPost, _ := http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/alice", bytes.NewBufferString(bodyPost))
+	reqPost, _ := http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/acme%7Calice", bytes.NewBufferString(bodyPost))
 	reqPost.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
 	respPost, err := http.DefaultClient.Do(reqPost)
 	if err != nil {
@@ -45,8 +45,8 @@ func TestAdminAPI_CRUD(t *testing.T) {
 		t.Errorf("expected 204 NoContent, got %d", respPost.StatusCode)
 	}
 
-	// Verify exact Redis state change (hash key should match "config:user:alice")
-	data, err := fixture.rdb.HGetAll(context.Background(), "config:user:alice").Result()
+	// Verify exact Redis state change (hash key should match "config:user:acme|alice")
+	data, err := fixture.rdb.HGetAll(context.Background(), "config:user:acme|alice").Result()
 	if err != nil {
 		t.Fatalf("failed to get Redis override: %v", err)
 	}
@@ -55,7 +55,7 @@ func TestAdminAPI_CRUD(t *testing.T) {
 	}
 
 	// 3. GET override again: should return applied=true and values
-	reqGet2, _ := http.NewRequest(http.MethodGet, fixture.adminURL+"/admin/limits/user/alice", nil)
+	reqGet2, _ := http.NewRequest(http.MethodGet, fixture.adminURL+"/admin/limits/user/acme%7Calice", nil)
 	reqGet2.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
 	respGet2, err := http.DefaultClient.Do(reqGet2)
 	if err != nil {
@@ -76,7 +76,7 @@ func TestAdminAPI_CRUD(t *testing.T) {
 	}
 
 	// 4. DELETE override
-	reqDel, _ := http.NewRequest(http.MethodDelete, fixture.adminURL+"/admin/limits/user/alice", nil)
+	reqDel, _ := http.NewRequest(http.MethodDelete, fixture.adminURL+"/admin/limits/user/acme%7Calice", nil)
 	reqDel.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
 	respDel, err := http.DefaultClient.Do(reqDel)
 	if err != nil {
@@ -89,7 +89,7 @@ func TestAdminAPI_CRUD(t *testing.T) {
 	}
 
 	// Verify deleted from Redis
-	exists, _ := fixture.rdb.Exists(context.Background(), "config:user:alice").Result()
+	exists, _ := fixture.rdb.Exists(context.Background(), "config:user:acme|alice").Result()
 	if exists > 0 {
 		t.Error("expected override key to be deleted from Redis, but it still exists")
 	}
@@ -113,7 +113,7 @@ func TestAdminAPI_MalformedInputs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req, _ := http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/alice", bytes.NewBufferString(tt.body))
+			req, _ := http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/acme%7Calice", bytes.NewBufferString(tt.body))
 			req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
@@ -138,15 +138,20 @@ func TestAdminAPI_InvalidOverrideIDRejected(t *testing.T) {
 	tests := []struct {
 		level, escapedID string
 	}{
-		{"user", "a%20b"},
-		{"user", "a%7Bb%7D"},
-		{"user", "a/b"},
-		{"user", "a%09b"},
-		{"user", strings.Repeat("a", identity.MaxIDLength+1)},
+		{"user", "acme%7Ca%20b"},
+		{"user", "acme%7Ca%7Bb%7D"},
+		{"user", "acme%7Ca/b"},
+		{"user", "acme%7Ca%09b"},
+		{"user", "acme%7C" + strings.Repeat("a", identity.MaxIDLength+1)},
+		{"user", "alice"},         // no tenant: user overrides are "<tenant>|<user>"
+		{"user", "%7Calice"},      // empty tenant
+		{"user", "acme%7C"},       // empty user
+		{"user", "t%20x%7Calice"}, // tenant part follows the tenant rules
+		{"user", "t%7Bx%7D%7Calice"},
 		{"tenant", "t%7Bx%7D"},
 		{"tenant", "t%20x"},
-		{"tenant", "t%7Cx"}, // '|' ends the tenant in keys; user IDs may contain it
-		{"user", "alice/"},  // a trailing slash is part of the ID, not silently dropped
+		{"tenant", "t%7Cx"},       // '|' ends the tenant in keys; user IDs may contain it
+		{"user", "acme%7Calice/"}, // a trailing slash is part of the ID, not silently dropped
 		{"tenant", "acme/"},
 	}
 	for _, tt := range tests {
@@ -180,25 +185,25 @@ func TestAdminAPI_InvalidOverrideIDRejected(t *testing.T) {
 		}
 	}
 
-	req, _ := http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/bob@example.com", bytes.NewBufferString(`{"capacity":5}`))
+	req, _ := http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/acme%7Cbob@example.com", bytes.NewBufferString(`{"capacity":5}`))
 	req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent || !fixture.mr.Exists("config:user:bob@example.com") {
+	if resp.StatusCode != http.StatusNoContent || !fixture.mr.Exists("config:user:acme|bob@example.com") {
 		t.Fatalf("email-style user override: status %d, keys %v", resp.StatusCode, fixture.mr.Keys())
 	}
 
-	req, _ = http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/auth0%7Cabc", bytes.NewBufferString(`{"capacity":5}`))
+	req, _ = http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/acme%7Cauth0%7Cabc", bytes.NewBufferString(`{"capacity":5}`))
 	req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent || !fixture.mr.Exists("config:user:auth0|abc") {
+	if resp.StatusCode != http.StatusNoContent || !fixture.mr.Exists("config:user:acme|auth0|abc") {
 		t.Fatalf("IdP-subject user override: status %d, keys %v", resp.StatusCode, fixture.mr.Keys())
 	}
 }
@@ -261,7 +266,7 @@ func TestAdminAPI_OversizedBodyRejected(t *testing.T) {
 
 	// Valid JSON with a capacity, padded past the cap by an unknown field.
 	body := `{"capacity":5,"pad":"` + strings.Repeat("x", maxAdminBodyBytes) + `"}`
-	for _, path := range []string{"/admin/limits/user/alice", "/admin/limits/global/", "/admin/routing/gateways/gw1"} {
+	for _, path := range []string{"/admin/limits/user/acme%7Calice", "/admin/limits/global/", "/admin/routing/gateways/gw1"} {
 		req, _ := http.NewRequest(http.MethodPost, fixture.adminURL+path, strings.NewReader(body))
 		req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
 		resp, err := http.DefaultClient.Do(req)
@@ -301,7 +306,7 @@ func TestEffectiveHierarchicalLimits_WarmCacheNoRedis(t *testing.T) {
 	// An admin write on this replica is visible on the next check, and the
 	// delete reverts it, without waiting for a refresh tick.
 	do := func(method, body string) {
-		req, _ := http.NewRequest(method, fixture.adminURL+"/admin/limits/user/alice", strings.NewReader(body))
+		req, _ := http.NewRequest(method, fixture.adminURL+"/admin/limits/user/acme%7Calice", strings.NewReader(body))
 		req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {

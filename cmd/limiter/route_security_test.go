@@ -119,7 +119,7 @@ func TestRouteSecurity_UnsupportedMethods(t *testing.T) {
 		key    string
 	}{
 		{fixture.adminSrv, http.MethodPost, "/admin/idempotency", fixture.cfg.AdminAPIKey},
-		{fixture.adminSrv, http.MethodPut, "/admin/limits/user/alice", fixture.cfg.AdminAPIKey},
+		{fixture.adminSrv, http.MethodPut, "/admin/limits/user/acme%7Calice", fixture.cfg.AdminAPIKey},
 		{fixture.adminSrv, http.MethodPost, "/admin/routing/gateways", fixture.cfg.AdminAPIKey},
 		{fixture.adminSrv, http.MethodPut, "/admin/circuit/redis", fixture.cfg.AdminAPIKey},
 		{fixture.adminSrv, http.MethodPost, "/admin/audit", fixture.cfg.AdminAPIKey},

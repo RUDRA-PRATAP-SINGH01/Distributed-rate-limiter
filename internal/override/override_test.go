@@ -29,20 +29,20 @@ func TestOverrideSetVisibleAcrossReplicas(t *testing.T) {
 	uid := "user-cross-replica"
 
 	// Warm cache on both replicas.
-	if _, ok := storeB.GetUserOverride(ctx, uid); ok {
+	if _, ok := storeB.GetUserOverride(ctx, "acme", uid); ok {
 		t.Fatal("unexpected pre-existing override")
 	}
 	storeB.RefreshGeneration(ctx)
-	if _, ok := storeB.GetUserOverride(ctx, uid); ok {
+	if _, ok := storeB.GetUserOverride(ctx, "acme", uid); ok {
 		t.Fatal("unexpected override after warm")
 	}
 
-	if err := storeA.SetOverride(ctx, "user", uid, Config{Capacity: 2, RefillRate: 0.1}); err != nil {
+	if err := storeA.SetOverride(ctx, "user", UserOverrideID("acme", uid), Config{Capacity: 2, RefillRate: 0.1}); err != nil {
 		t.Fatal(err)
 	}
 
 	storeB.RefreshGeneration(ctx)
-	cfg, ok := storeB.GetUserOverride(ctx, uid)
+	cfg, ok := storeB.GetUserOverride(ctx, "acme", uid)
 	if !ok || cfg.Capacity != 2 {
 		t.Fatalf("replica B expected capacity 2, got ok=%v cfg=%+v", ok, cfg)
 	}
@@ -54,15 +54,15 @@ func TestOverrideUpdateVisibleAcrossReplicas(t *testing.T) {
 	ctx := context.Background()
 	uid := "user-update"
 
-	_ = storeA.SetOverride(ctx, "user", uid, Config{Capacity: 5, RefillRate: 1})
+	_ = storeA.SetOverride(ctx, "user", UserOverrideID("acme", uid), Config{Capacity: 5, RefillRate: 1})
 	storeB.RefreshGeneration(ctx)
-	if cfg, ok := storeB.GetUserOverride(ctx, uid); !ok || cfg.Capacity != 5 {
+	if cfg, ok := storeB.GetUserOverride(ctx, "acme", uid); !ok || cfg.Capacity != 5 {
 		t.Fatalf("initial propagate failed: ok=%v cfg=%+v", ok, cfg)
 	}
 
-	_ = storeA.SetOverride(ctx, "user", uid, Config{Capacity: 1, RefillRate: 0.1})
+	_ = storeA.SetOverride(ctx, "user", UserOverrideID("acme", uid), Config{Capacity: 1, RefillRate: 0.1})
 	storeB.RefreshGeneration(ctx)
-	cfg, ok := storeB.GetUserOverride(ctx, uid)
+	cfg, ok := storeB.GetUserOverride(ctx, "acme", uid)
 	if !ok || cfg.Capacity != 1 {
 		t.Fatalf("update propagate failed: ok=%v cfg=%+v", ok, cfg)
 	}
@@ -74,17 +74,17 @@ func TestOverrideDeleteVisibleAcrossReplicas(t *testing.T) {
 	ctx := context.Background()
 	uid := "user-delete"
 
-	_ = storeA.SetOverride(ctx, "user", uid, Config{Capacity: 3, RefillRate: 1})
+	_ = storeA.SetOverride(ctx, "user", UserOverrideID("acme", uid), Config{Capacity: 3, RefillRate: 1})
 	storeB.RefreshGeneration(ctx)
-	if _, ok := storeB.GetUserOverride(ctx, uid); !ok {
+	if _, ok := storeB.GetUserOverride(ctx, "acme", uid); !ok {
 		t.Fatal("expected override before delete")
 	}
 
-	if err := storeA.DeleteOverride(ctx, "user", uid); err != nil {
+	if err := storeA.DeleteOverride(ctx, "user", UserOverrideID("acme", uid)); err != nil {
 		t.Fatal(err)
 	}
 	storeB.RefreshGeneration(ctx)
-	if _, ok := storeB.GetUserOverride(ctx, uid); ok {
+	if _, ok := storeB.GetUserOverride(ctx, "acme", uid); ok {
 		t.Fatal("replica B still sees deleted override")
 	}
 }
@@ -104,13 +104,13 @@ func TestOverrideConcurrentReadWrite(t *testing.T) {
 			defer wg.Done()
 			<-start
 			uid := "user-race"
-			_ = storeA.SetOverride(ctx, "user", uid, Config{Capacity: n%5 + 1, RefillRate: 1})
+			_ = storeA.SetOverride(ctx, "user", UserOverrideID("acme", uid), Config{Capacity: n%5 + 1, RefillRate: 1})
 		}(i)
 		go func() {
 			defer wg.Done()
 			<-start
 			storeB.RefreshGeneration(ctx)
-			_, _ = storeB.GetUserOverride(ctx, "user-race")
+			_, _ = storeB.GetUserOverride(ctx, "acme", "user-race")
 		}()
 	}
 	close(start)
@@ -123,14 +123,14 @@ func TestOverrideReplicaRestartClearsStaleCache(t *testing.T) {
 	ctx := context.Background()
 	uid := "user-restart"
 
-	_ = storeA.SetOverride(ctx, "user", uid, Config{Capacity: 4, RefillRate: 1})
+	_ = storeA.SetOverride(ctx, "user", UserOverrideID("acme", uid), Config{Capacity: 4, RefillRate: 1})
 	storeB.RefreshGeneration(ctx)
-	_, _ = storeB.GetUserOverride(ctx, uid)
+	_, _ = storeB.GetUserOverride(ctx, "acme", uid)
 
 	// Simulate restart: new Store with same Redis, stale cache empty.
 	storeB2 := NewStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}), 5*time.Second)
 	storeB2.RefreshGeneration(ctx)
-	cfg, ok := storeB2.GetUserOverride(ctx, uid)
+	cfg, ok := storeB2.GetUserOverride(ctx, "acme", uid)
 	if !ok || cfg.Capacity != 4 {
 		t.Fatalf("restarted replica expected capacity 4, got ok=%v cfg=%+v", ok, cfg)
 	}
@@ -141,14 +141,14 @@ func TestOverrideRedisInterruptionDoesNotPermanentStaleCache(t *testing.T) {
 	uid := "user-redis-blip"
 	ctx := context.Background()
 
-	_ = storeA.SetOverride(ctx, "user", uid, Config{Capacity: 7, RefillRate: 1})
+	_ = storeA.SetOverride(ctx, "user", UserOverrideID("acme", uid), Config{Capacity: 7, RefillRate: 1})
 	storeB.RefreshGeneration(ctx)
-	_, _ = storeB.GetUserOverride(ctx, uid)
+	_, _ = storeB.GetUserOverride(ctx, "acme", uid)
 
 	mr.Close()
 	storeB.RefreshGeneration(ctx) // Redis down: should not advance generation
 
-	_ = storeA.SetOverride(ctx, "user", uid, Config{Capacity: 1, RefillRate: 0.1})
+	_ = storeA.SetOverride(ctx, "user", UserOverrideID("acme", uid), Config{Capacity: 1, RefillRate: 0.1})
 	// storeB still has old cached value until Redis returns — acceptable bounded by next successful RefreshGeneration
 }
 
@@ -158,7 +158,7 @@ func TestOverrideGetRespectsContextCancellation(t *testing.T) {
 	ctx := context.Background()
 	uid := "user-ctx-cancel"
 
-	_ = storeA.SetOverride(ctx, "user", uid, Config{Capacity: 5, RefillRate: 1})
+	_ = storeA.SetOverride(ctx, "user", UserOverrideID("acme", uid), Config{Capacity: 5, RefillRate: 1})
 
 	// Flush cache to force Redis hit.
 	storeA.cache.Range(func(k, _ any) bool { storeA.cache.Delete(k); return true })
@@ -167,7 +167,7 @@ func TestOverrideGetRespectsContextCancellation(t *testing.T) {
 	cancelCtx, cancel := context.WithCancel(ctx)
 	cancel()
 
-	_, ok := storeA.GetUserOverride(cancelCtx, uid)
+	_, ok := storeA.GetUserOverride(cancelCtx, "acme", uid)
 	if ok {
 		t.Fatal("expected GetUserOverride to return false with cancelled context on cache miss")
 	}
@@ -182,7 +182,7 @@ func TestOverrideSetRespectsContextDeadline(t *testing.T) {
 	defer cancel()
 	time.Sleep(2 * time.Millisecond)
 
-	err := storeA.SetOverride(ctx, "user", "uid", Config{Capacity: 1, RefillRate: 1})
+	err := storeA.SetOverride(ctx, "user", UserOverrideID("acme", "uid"), Config{Capacity: 1, RefillRate: 1})
 	if err == nil {
 		t.Fatal("expected SetOverride to return error with expired context")
 	}
@@ -195,12 +195,12 @@ func TestOverrideMissIsCached(t *testing.T) {
 	defer mr.Close()
 	ctx := context.Background()
 
-	if _, ok := storeA.GetUserOverride(ctx, "user-none"); ok {
+	if _, ok := storeA.GetUserOverride(ctx, "acme", "user-none"); ok {
 		t.Fatal("unexpected override")
 	}
 	before := mr.CommandCount()
 	for i := 0; i < 50; i++ {
-		if _, ok := storeA.GetUserOverride(ctx, "user-none"); ok {
+		if _, ok := storeA.GetUserOverride(ctx, "acme", "user-none"); ok {
 			t.Fatal("unexpected override")
 		}
 	}
@@ -229,32 +229,32 @@ func TestOverrideRefreshLoopPicksUpOtherReplicaWrites(t *testing.T) {
 	}
 	waitTick()
 
-	if _, ok := storeB.GetUserOverride(ctx, uid); ok {
+	if _, ok := storeB.GetUserOverride(ctx, "acme", uid); ok {
 		t.Fatal("unexpected pre-existing override")
 	}
-	if err := storeA.SetOverride(ctx, "user", uid, Config{Capacity: 2, RefillRate: 0.1}); err != nil {
+	if err := storeA.SetOverride(ctx, "user", UserOverrideID("acme", uid), Config{Capacity: 2, RefillRate: 0.1}); err != nil {
 		t.Fatal(err)
 	}
-	if cfg, ok := storeA.GetUserOverride(ctx, uid); !ok || cfg.Capacity != 2 {
+	if cfg, ok := storeA.GetUserOverride(ctx, "acme", uid); !ok || cfg.Capacity != 2 {
 		t.Fatalf("writer replica must see its own write at once, got ok=%v cfg=%+v", ok, cfg)
 	}
-	if _, ok := storeB.GetUserOverride(ctx, uid); ok {
+	if _, ok := storeB.GetUserOverride(ctx, "acme", uid); ok {
 		t.Fatal("replica B should serve its cached miss until the next tick")
 	}
 
 	waitTick()
-	if cfg, ok := storeB.GetUserOverride(ctx, uid); !ok || cfg.Capacity != 2 {
+	if cfg, ok := storeB.GetUserOverride(ctx, "acme", uid); !ok || cfg.Capacity != 2 {
 		t.Fatalf("replica B expected capacity 2 after tick, got ok=%v cfg=%+v", ok, cfg)
 	}
 
-	if err := storeA.DeleteOverride(ctx, "user", uid); err != nil {
+	if err := storeA.DeleteOverride(ctx, "user", UserOverrideID("acme", uid)); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := storeA.GetUserOverride(ctx, uid); ok {
+	if _, ok := storeA.GetUserOverride(ctx, "acme", uid); ok {
 		t.Fatal("writer replica still sees its deleted override")
 	}
 	waitTick()
-	if _, ok := storeB.GetUserOverride(ctx, uid); ok {
+	if _, ok := storeB.GetUserOverride(ctx, "acme", uid); ok {
 		t.Fatal("replica B still sees deleted override after tick")
 	}
 }
@@ -267,19 +267,19 @@ func TestOverrideLocalWriteDropsOtherReplicasStaleEntries(t *testing.T) {
 	defer mr.Close()
 	ctx := context.Background()
 
-	_ = storeA.SetOverride(ctx, "user", "x", Config{Capacity: 5, RefillRate: 1})
-	if cfg, ok := storeA.GetUserOverride(ctx, "x"); !ok || cfg.Capacity != 5 {
+	_ = storeA.SetOverride(ctx, "user", UserOverrideID("acme", "x"), Config{Capacity: 5, RefillRate: 1})
+	if cfg, ok := storeA.GetUserOverride(ctx, "acme", "x"); !ok || cfg.Capacity != 5 {
 		t.Fatalf("got ok=%v cfg=%+v", ok, cfg)
 	}
 	if _, ok := storeA.GetTenantOverride(ctx, "t"); ok {
 		t.Fatal("unexpected tenant override")
 	}
 
-	_ = storeB.SetOverride(ctx, "user", "x", Config{Capacity: 1, RefillRate: 1})
+	_ = storeB.SetOverride(ctx, "user", UserOverrideID("acme", "x"), Config{Capacity: 1, RefillRate: 1})
 	_ = storeB.SetOverride(ctx, "tenant", "t", Config{Capacity: 3, RefillRate: 1})
-	_ = storeA.SetOverride(ctx, "user", "y", Config{Capacity: 9, RefillRate: 1})
+	_ = storeA.SetOverride(ctx, "user", UserOverrideID("acme", "y"), Config{Capacity: 9, RefillRate: 1})
 
-	if cfg, ok := storeA.GetUserOverride(ctx, "x"); !ok || cfg.Capacity != 1 {
+	if cfg, ok := storeA.GetUserOverride(ctx, "acme", "x"); !ok || cfg.Capacity != 1 {
 		t.Fatalf("replica A kept stale user override: ok=%v cfg=%+v", ok, cfg)
 	}
 	if cfg, ok := storeA.GetTenantOverride(ctx, "t"); !ok || cfg.Capacity != 3 {
@@ -297,7 +297,7 @@ func TestOverrideRedisErrorIsNotCachedAsMiss(t *testing.T) {
 	uid := "user-outage"
 
 	mr.Close()
-	if _, ok := storeA.GetUserOverride(ctx, uid); ok {
+	if _, ok := storeA.GetUserOverride(ctx, "acme", uid); ok {
 		t.Fatal("expected fallback to defaults while Redis is down")
 	}
 	storeA.refreshTick(ctx) // must not panic or clear state on error
@@ -306,8 +306,8 @@ func TestOverrideRedisErrorIsNotCachedAsMiss(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Written without a generation bump: only a fresh read can see it.
-	mr.HSet("config:user:"+uid, "capacity", "4", "refill_rate", "1")
-	if cfg, ok := storeA.GetUserOverride(ctx, uid); !ok || cfg.Capacity != 4 {
+	mr.HSet("config:user:acme|"+uid, "capacity", "4", "refill_rate", "1")
+	if cfg, ok := storeA.GetUserOverride(ctx, "acme", uid); !ok || cfg.Capacity != 4 {
 		t.Fatalf("Redis error was cached as a miss: ok=%v cfg=%+v", ok, cfg)
 	}
 }
@@ -322,7 +322,7 @@ func TestOverrideRefreshTickDropsExpiredEntries(t *testing.T) {
 	ctx := context.Background()
 
 	for _, id := range []string{"a", "b", "c"} {
-		store.GetUserOverride(ctx, id)
+		store.GetUserOverride(ctx, "acme", id)
 	}
 	store.refreshTick(ctx)
 	n := 0
@@ -337,4 +337,39 @@ func TestOverrideStartGenerationRefreshStops(t *testing.T) {
 	defer mr.Close()
 	stop := storeA.StartGenerationRefresh(time.Hour)
 	stop() // returns only once the poller goroutine has exited
+}
+
+// TestUserOverrideIsTenantScoped: a user override belongs to one tenant, like
+// the user bucket rate:user:<tenant>|<user>. Raising acme's alice must not
+// touch globex's alice, and a pre-upgrade unscoped config:user:<user> key is
+// no longer read.
+func TestUserOverrideIsTenantScoped(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store := NewStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}), time.Minute)
+	ctx := context.Background()
+
+	if err := store.SetOverride(ctx, "user", UserOverrideID("acme", "alice"), Config{Capacity: 50, RefillRate: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if !mr.Exists("config:user:acme|alice") {
+		t.Fatalf("expected key config:user:acme|alice, got %v", mr.Keys())
+	}
+	if cfg, ok := store.GetUserOverride(ctx, "acme", "alice"); !ok || cfg.Capacity != 50 {
+		t.Fatalf("acme/alice: got %+v ok=%v, want capacity 50", cfg, ok)
+	}
+	if cfg, ok := store.GetUserOverride(ctx, "globex", "alice"); ok {
+		t.Fatalf("globex/alice must not see acme's override, got %+v", cfg)
+	}
+
+	// The first '|' ends the tenant, so a user ID containing '|' stays distinct.
+	mr.HSet("config:user:auth0|abc", "capacity", "7", "refill_rate", "1")
+	if cfg, ok := store.GetUserOverride(ctx, "default", "auth0|abc"); ok {
+		t.Fatalf("default/auth0|abc must not read tenant auth0's user abc, got %+v", cfg)
+	}
+
+	// Legacy unscoped keys are ignored after the upgrade.
+	mr.HSet("config:user:bob", "capacity", "3", "refill_rate", "1")
+	if cfg, ok := store.GetUserOverride(ctx, "default", "bob"); ok {
+		t.Fatalf("legacy config:user:bob must be ignored, got %+v", cfg)
+	}
 }

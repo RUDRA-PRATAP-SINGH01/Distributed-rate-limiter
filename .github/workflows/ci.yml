@@ -106,12 +106,12 @@ jobs:
             -run 'TestSidecarHealth_LimiterAndRedisHealthy$'
 
       # Security regression gates: no replay bypass (C-05), refuse weak/dev keys
-      # at startup, tenant-scoped hierarchical keys, user IDs validated before
-      # they reach Redis (N-15).
+      # at startup, tenant-scoped hierarchical keys and user overrides, user IDs
+      # validated before they reach Redis (N-15).
       - name: Security gates (replay bypass, weak keys, tenant isolation, ID validation)
         run: |
-          go test -count=1 -timeout 120s ./internal/auth/ ./internal/identity/ ./internal/limiter/ ./cmd/limiter/ ./cmd/sidecar/ \
-            -run 'TestIsWeakKey$|TestCheckSecrets$|TestValidateSecurity$|TestLoadConfig_StartupGate$|TestValidateSidecarSecurity$|TestSidecarMain_RefusesWeakKey$|TestCheckHandlers_IdempotentReplayParamConsumesQuota$|TestSidecar_NeverSendsIdempotentReplayParam$|TestHierarchicalKeys_TenantScopedAndUnambiguous$|TestHierarchicalHandler_UserBucketIsolatedPerTenant$|TestSidecar_CacheKeyIsTenantScoped$|TestValidateID$|TestResolveUserID_Validates$|TestCheckHandlers_InvalidUserIDRejected$|TestCheckHandlers_EmailStyleUserIDAllowed$|TestSidecar_InvalidUserIDRejected$|TestAdminAPI_InvalidOverrideIDRejected$|TestFlatBucket_DoesNotShareHierarchicalKeys$'
+          go test -count=1 -timeout 120s ./internal/auth/ ./internal/identity/ ./internal/limiter/ ./internal/override/ ./cmd/limiter/ ./cmd/sidecar/ \
+            -run 'TestIsWeakKey$|TestCheckSecrets$|TestValidateSecurity$|TestLoadConfig_StartupGate$|TestValidateSidecarSecurity$|TestSidecarMain_RefusesWeakKey$|TestCheckHandlers_IdempotentReplayParamConsumesQuota$|TestSidecar_NeverSendsIdempotentReplayParam$|TestHierarchicalKeys_TenantScopedAndUnambiguous$|TestHierarchicalHandler_UserBucketIsolatedPerTenant$|TestSidecar_CacheKeyIsTenantScoped$|TestValidateID$|TestResolveUserID_Validates$|TestCheckHandlers_InvalidUserIDRejected$|TestCheckHandlers_EmailStyleUserIDAllowed$|TestSidecar_InvalidUserIDRejected$|TestAdminAPI_InvalidOverrideIDRejected$|TestFlatBucket_DoesNotShareHierarchicalKeys$|TestUserOverrideIsTenantScoped$|TestHierarchicalHandler_UserOverrideIsolatedPerTenant$'
 
       # Sidecar admission gates: K tokens admit exactly K of 100 concurrent
       # requests (C-04, no singleflight), a cancelled request neither fails a concurrent one nor leaks a half-open breaker probe,

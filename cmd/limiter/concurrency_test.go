@@ -116,7 +116,7 @@ func TestConcurrency_AdminOverrides(t *testing.T) {
 			<-barrier
 
 			body := fmt.Sprintf(`{"capacity": %d}`, 10+id)
-			req, err := http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/alice", bytes.NewBufferString(body))
+			req, err := http.NewRequest(http.MethodPost, fixture.adminURL+"/admin/limits/user/acme%7Calice", bytes.NewBufferString(body))
 			if err != nil {
 				clientErr.Add(1)
 				return

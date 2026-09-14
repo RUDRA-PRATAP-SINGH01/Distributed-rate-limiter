@@ -1069,13 +1069,13 @@ sequenceDiagram
     participant L as Limiter 8080
     participant S as Override Cache
 
-    OP->>ADM: POST /admin/limits/user/alice {"capacity": 20}
-    ADM->>R: HSET config:user:alice
+    OP->>ADM: POST /admin/limits/user/acme%7Calice {"capacity": 20}
+    ADM->>R: HSET config:user:acme|alice
     ADM-->>OP: 201 Created
 
     Note over L: Next hierarchical check for alice
     L->>S: Check local cache (miss or expired)
-    S->>R: HGETALL config:user:alice
+    S->>R: HGETALL config:user:acme|alice
     R-->>S: capacity=20, refill_rate=2
     S->>L: Effective limits merged with defaults
 ```
@@ -1086,7 +1086,7 @@ sequenceDiagram
 |-------|------|---------|
 | Global | `/admin/limits/global/default` | Platform-wide cap change |
 | Tenant | `/admin/limits/tenant/{id}` | Bump quota for customer "acme" |
-| User | `/admin/limits/user/{id}` | Unblock a specific user |
+| User | `/admin/limits/user/{tenant\|user}` | Unblock one tenant's user (`default\|<user>` also drives flat `/check`) |
 | Endpoint | `/admin/limits/endpoint/{tenant\|path}` | Restrict expensive endpoint |
 
 Override reads use a generation-validated local cache that also caches "no override" (`config:generation` increments on every admin write/delete; each limiter polls it every 1 s in the background and drops stale entries), so a warm hierarchical check makes no override round trip to Redis. `OVERRIDE_CACHE_TTL_MS` (default 5000) bounds Redis read amplification for unchanged generations — a write is visible on the **next hierarchical check** on the replica that took it and within 1 s on the others, not after TTL expiry.
@@ -1094,18 +1094,18 @@ Override reads use a generation-validated local cache that also caches "no overr
 ### Example Commands
 
 ```bash
-# Give alice a higher limit
-curl -X POST http://localhost:8082/admin/limits/user/alice \
+# Give tenant acme's alice a higher limit (%7C is "|")
+curl -X POST http://localhost:8082/admin/limits/user/acme%7Calice \
   -H "X-API-Key: dev-key-change-in-prod" \
   -H "Content-Type: application/json" \
   -d '{"capacity": 20, "refill_rate": 2}'
 
 # Read current override
-curl http://localhost:8082/admin/limits/user/alice \
+curl http://localhost:8082/admin/limits/user/acme%7Calice \
   -H "X-API-Key: dev-key-change-in-prod"
 
 # Remove override (revert to defaults)
-curl -X DELETE http://localhost:8082/admin/limits/user/alice \
+curl -X DELETE http://localhost:8082/admin/limits/user/acme%7Calice \
   -H "X-API-Key: dev-key-change-in-prod"
 ```
 
@@ -1182,7 +1182,7 @@ flowchart LR
 
 **Identity resolution:** In this demo, `X-User-ID` is accepted from the client for simplicity. **In production, identity must be derived from verified JWT claims** (or equivalent mTLS/service identity) at an upstream auth gateway — never trust client-supplied user headers on a payment path. Query string `user_id` is opt-in for local testing only and can be spoofed.
 
-User and tenant IDs must be 1–128 bytes (UTF-8) of Unicode letters, digits, combining marks and `- _ . : @ +` (e.g. `alice`, `user-123`, `bob@example.com`, `José`, `राम`). User IDs may also contain `|` so IdP subjects such as `auth0|5f7c...` work; tenant IDs may not, because `|` ends the tenant in hierarchical keys. Anything else (spaces, `{`, `}`, `/`, control characters, longer IDs) is rejected with `400` before quota, cache, idempotency or audit state is touched. The same rule applies to `/admin/limits/user/<id>` and `/admin/limits/tenant/<id>`.
+User and tenant IDs must be 1–128 bytes (UTF-8) of Unicode letters, digits, combining marks and `- _ . : @ +` (e.g. `alice`, `user-123`, `bob@example.com`, `José`, `राम`). User IDs may also contain `|` so IdP subjects such as `auth0|5f7c...` work; tenant IDs may not, because `|` ends the tenant in hierarchical keys. Anything else (spaces, `{`, `}`, `/`, control characters, longer IDs) is rejected with `400` before quota, cache, idempotency or audit state is touched. The same rule applies to `/admin/limits/tenant/<id>` and to both halves of `/admin/limits/user/<tenant>|<user>` (split on the first `|`; a bare `<user>` is rejected with `400`).
 
 ### Production Hardening Checklist
 
@@ -1437,7 +1437,7 @@ Every design decision in this project has a cost. Here is an honest accounting.
 | **Separate admin port (8082)** | Network isolation for override API | Two ports to secure and expose |
 | **503 vs 429 separation** | Clear failure modes for operators | Clients must handle both status codes |
 | **Low-cardinality metrics** | Prometheus stays stable under load | No per-user observability |
-| **Runtime overrides with generation-validated cache** | No override round trip on a warm hierarchical check | Other replicas see a write within 1 s (background `config:generation` poll); flat `/check` ignores overrides |
+| **Runtime overrides with generation-validated cache** | No override round trip on a warm hierarchical check | Other replicas see a write within 1 s (background `config:generation` poll); flat `/check` applies only the default-tenant user override |
 | **Query param user ID (dev only)** | Easy local testing | Spoofable if left enabled in production |
 | **Redis idempotency store** | Fleet-wide duplicate suppression without app changes | Not exactly-once; crash window can re-execute upstream |
 | **409 for in-progress** | Simple client retry contract | Clients must backoff and retry |

@@ -64,7 +64,7 @@ TTL: `EXPIRE 3600` on hierarchical/token keys (idle eviction).
 |-----|--------|
 | `config:global:default` | `capacity`, `refill_rate` |
 | `config:tenant:{id}` | same |
-| `config:user:{id}` | same |
+| `config:user:{tenant\|user}` | same |
 | `config:endpoint:{tenant\|path}` | same |
 | `config:generation` | monotonic counter (INCR on write/delete) |
 
