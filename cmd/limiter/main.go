@@ -98,8 +98,11 @@ func main() {
 	)
 
 	// Override store sits beside the algorithm layer: limits can be tuned at runtime
-	// without redeploying binaries. Local TTL cache avoids a Redis round-trip per check.
+	// without redeploying binaries. Lookups (including "no override") are cached
+	// locally; a background poll of config:generation picks up other replicas'
+	// writes, so a warm check makes no override round trip to Redis.
 	overrideStore = override.NewStore(rdb, time.Duration(cfg.OverrideCacheTTLMs)*time.Millisecond)
+	stopOverrideRefresh := overrideStore.StartGenerationRefresh(override.GenerationRefreshInterval)
 
 	// Algorithm is swappable via env. Token bucket gives smooth refill; sliding window
 	// gives hard per-window caps. Both use Lua so increment + read is atomic cluster-wide.
@@ -213,6 +216,7 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		logging.Fatal("Server forced to shutdown", "error", err)
 	}
+	stopOverrideRefresh()
 	if auditStore != nil && auditCfg.Enabled && auditCfg.Async {
 		logging.Info(ctx, "Draining audit queue", "component", "limiter")
 		if err := auditStore.Shutdown(ctx); err != nil {

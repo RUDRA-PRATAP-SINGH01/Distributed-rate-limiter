@@ -71,8 +71,8 @@ capacities, refillRates := effectiveHierarchicalLimits(...)
 
 On every `/check_hierarchical` call:
 
-1. `store.RefreshGeneration(ctx)` — check `config:generation`.
-2. Per-level: env default → Redis override (if exists).
+1. Per-level: env default → override from the local cache (hits and misses are cached, so a warm check makes no override round trip).
+2. The cache is invalidated by a background poll of `config:generation` every 1 s (`override.GenerationRefreshInterval`) and at once by an admin write on the same replica; another replica's write applies here within one interval.
 3. Pass capacities + refill rates to Lua.
 
 `X-RateLimit-Limit` header = **smallest capacity** across levels (to show the bottleneck).
@@ -84,7 +84,7 @@ On every `/check_hierarchical` call:
 ```
 Client → Sidecar (optional) → GET /check_hierarchical?endpoint=...
   → auth (INTERNAL_API_KEY)
-  → RefreshGeneration + override merge
+  → override merge (local cache)
   → hierarchical.lua (4 KEYS, 10 ARGV)
   → audit record (async)
   → JSON {allowed, remaining}

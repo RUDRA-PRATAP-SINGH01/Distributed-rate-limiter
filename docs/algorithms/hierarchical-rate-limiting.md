@@ -89,7 +89,7 @@ Return `{allowed, remaining}`.
 
 **Override merge** (`effectiveHierarchicalLimits`):
 
-1. `store.RefreshGeneration(ctx)` — invalidate local cache if `config:generation` advanced.
+1. Read each level from the local override cache (hits and misses are cached; a background poll of `config:generation` every 1 s invalidates it, so a warm check makes no override round trip).
 2. Merge `config:global:default`, `config:tenant:{id}`, `config:user:{id}`, `config:endpoint:{tenant|path}` over env defaults.
 3. Pass merged capacities/rates as ARGV into Lua.
 
@@ -105,7 +105,7 @@ Return `{allowed, remaining}`.
 
 1. **Wrong key count:** `AllowWithParams` returns error if arity ≠ 4.
 2. **Global exhaustion:** User bucket may have tokens but request still denied — correct behavior.
-3. **Override staleness:** If `GET config:generation` fails, local cache may persist until `OVERRIDE_CACHE_TTL_MS` (default 5000 ms).
+3. **Override staleness:** Another replica's write applies within one 1 s refresh interval; if `GET config:generation` fails, local cache may persist until `OVERRIDE_CACHE_TTL_MS` (default 5000 ms).
 4. **Idle key TTL:** `EXPIRE 3600` per level; expired keys re-init to full capacity on next hit.
 5. **Redis error:** **503** `"Hierarchical rate limiter unavailable"` — distinct from quota **429**.
 
@@ -120,7 +120,7 @@ Return `{allowed, remaining}`.
 | `ENDPOINT_CAPACITY` | `10` | Level 3 (often tightest) |
 
 - Admin writes bump `config:generation` atomically with `HSET` (`override.SetOverride` pipeline).
-- Cross-replica visibility: next `/check_hierarchical` after successful `RefreshGeneration` — not fixed TTL wait.
+- Cross-replica visibility: within one generation refresh interval (1 s) on each replica; immediate on the replica that took the admin write.
 - Debug unfair 429s: `HGETALL` each of the four keys for the request path.
 - Sidecar hierarchical mode calls `/check_hierarchical?endpoint={path}` (`cmd/sidecar/main.go`).
 

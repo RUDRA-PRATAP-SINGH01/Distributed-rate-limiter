@@ -120,7 +120,7 @@ Follow-up (new test / runbook / won't-fix):
 
 - PUT/POST override via admin API with `ADMIN_API_KEY`.
 - Immediate `/check_hierarchical` for that tenant/user.
-- Delete override; confirm revert within `OVERRIDE_CACHE_TTL_MS` (5s in compose).
+- Delete override; confirm revert on the next check on the same limiter, and within 1 s on a second limiter (`docker-compose.scale.yml`).
 
 **Oracles:** Audit event exists; old process memory is not the source of truth.
 

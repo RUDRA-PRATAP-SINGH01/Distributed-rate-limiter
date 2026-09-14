@@ -141,8 +141,8 @@ sequenceDiagram
     S->>L: GET /check_hierarchical?endpoint=/api/login
     Note over S,L: Headers: X-User-ID, X-Tenant-ID, INTERNAL_API_KEY
     L->>L: Build keys global, tenant, user, endpoint
-    L->>O: effectiveHierarchicalLimits (RefreshGeneration)
-    O->>R: override merge
+    L->>O: effectiveHierarchicalLimits (local cache)
+    O-->>R: HGETALL per level on cache miss only
     L->>R: hierarchical.lua EVAL (4 keys)
     R-->>L: allowed, min remaining
     L-->>S: 200 or 429

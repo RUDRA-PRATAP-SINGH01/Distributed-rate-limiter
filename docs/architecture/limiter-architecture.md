@@ -98,7 +98,7 @@ Every request consumes quota. There is no caller-controlled bypass: the former `
 | Sliding window | `sw:{userID}` ZSET | `sliding_window.lua` | `/check` |
 | Hierarchical buckets | 4× `rate:*` hashes | `hierarchical.lua` | `/check_hierarchical` |
 | Runtime overrides | override Redis keys + `config:generation` | Admin API `:8082` | `effectiveHierarchicalLimits` |
-| Override local cache | `sync.Map` in limiter process | `override.Store.RefreshGeneration` | hierarchical path only |
+| Override local cache (hits and misses) | `sync.Map` in limiter process | lookups; flushed by `RefreshGeneration` (1 s background poll) | hierarchical path only |
 | Redis circuit | `cb:redis` hash | `record.lua` / `allow.lua` | `checkRedisCircuit` |
 | Audit events | `audit:event:{id}` + secondary indexes | `audit.append.lua` | Admin `/admin/audit` |
 
@@ -158,7 +158,7 @@ Every request consumes quota. There is no caller-controlled bypass: the former `
 - HTTP handlers stateless; Go `net/http` per-connection goroutines.
 - Redis Lua serializes conflicting operations per key (single-threaded Redis primary).
 - Audit async mode: bounded channel + worker pool; `Record` non-blocking enqueue or drop.
-- Override cache: `sync.Map` — per-replica; `RefreshGeneration` before hierarchical merge.
+- Override cache: `sync.Map` — per-replica; `RefreshGeneration` runs in a background goroutine every 1 s (started/stopped in `main.go`), not on the hierarchical merge.
 - `TestLimiter` concurrency tests exist (`cmd/limiter/concurrency_test.go`) — parallel `/check` safety.
 
 ## Operational Behavior
@@ -171,7 +171,7 @@ Every request consumes quota. There is no caller-controlled bypass: the former `
 | `ENABLE_HIERARCHICAL` | `true` | Registers `/check_hierarchical` |
 | `ENABLE_AUDIT_TRAIL` | compose `true` | Audit store active |
 | `AUDIT_ASYNC` | env-driven | Async workers + shutdown drain |
-| `OVERRIDE_CACHE_TTL_MS` | 5000 | Local override cache TTL |
+| `OVERRIDE_CACHE_TTL_MS` | 5000 | Local override cache TTL (hits and misses); generation poll is a fixed 1 s |
 | `CIRCUIT_FAIL_OPEN` | `false` | Redis CB error bypass |
 | `METRICS_REQUIRE_AUTH` | `false` | Prometheus scrape auth |
 

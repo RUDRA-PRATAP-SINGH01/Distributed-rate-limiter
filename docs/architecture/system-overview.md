@@ -122,7 +122,7 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 |-------|-------|---------|----------------|
 | Quota tokens / window counts | **Limiter + Redis** | `rate:*`, `sw:*` keys | Fleet-wide consistent (Lua atomic) |
 | Hierarchical buckets | **Limiter + Redis** | `rate:global`, `rate:tenant:*`, `rate:user:*`, `rate:endpoint:*` | Single Lua RTT, 4 keys |
-| Runtime limit overrides | **Admin → Redis** | override keys + `config:generation` | Limiter local `sync.Map` cache, generation-validated |
+| Runtime limit overrides | **Admin → Redis** | override keys + `config:generation` | Limiter local `sync.Map` cache (hits and misses), generation-validated; other replicas' writes apply within 1 s |
 | Redis circuit (`cb:redis`) | **Limiter** | Redis hash | Shared across limiter replicas |
 | Central-limiter circuit (`cb:central-limiter`) | **Sidecar** | Redis hash | Per sidecar fleet, idempotency/routing paths |
 | Denial cache | **Sidecar process** | `sync.Map` | **Not** shared across sidecar replicas |
@@ -173,7 +173,7 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 - **Sidecar**: `sync.Map` denial cache with an atomic key counter (`storeDenial` / `evictCacheEntry`); no request coalescing; cache sweeper goroutine every 10s (`StartCacheSweeper`).
 - **Limiter**: Stateless HTTP handlers; Redis Lua serializes per-key mutations.
 - **Audit**: Optional async worker pool + bounded queue; full queue → drop + metric (`audit/store.go`).
-- **Override cache**: `sync.Map` + generation stamp; admin write increments `config:generation`.
+- **Override cache**: `sync.Map` + generation stamp; admin write increments `config:generation`; a background goroutine polls it every 1 s.
 
 ## Operational Behavior
 

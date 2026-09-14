@@ -1089,7 +1089,7 @@ sequenceDiagram
 | User | `/admin/limits/user/{id}` | Unblock a specific user |
 | Endpoint | `/admin/limits/endpoint/{tenant\|path}` | Restrict expensive endpoint |
 
-Override reads use a generation-validated local cache (`config:generation` increments on every admin write/delete; `RefreshGeneration` on each hierarchical check invalidates stale entries). `OVERRIDE_CACHE_TTL_MS` (default 5000) bounds Redis read amplification for unchanged generations — cross-replica visibility is on the **next hierarchical check** after a write, not after TTL expiry.
+Override reads use a generation-validated local cache that also caches "no override" (`config:generation` increments on every admin write/delete; each limiter polls it every 1 s in the background and drops stale entries), so a warm hierarchical check makes no override round trip to Redis. `OVERRIDE_CACHE_TTL_MS` (default 5000) bounds Redis read amplification for unchanged generations — a write is visible on the **next hierarchical check** on the replica that took it and within 1 s on the others, not after TTL expiry.
 
 ### Example Commands
 
@@ -1437,7 +1437,7 @@ Every design decision in this project has a cost. Here is an honest accounting.
 | **Separate admin port (8082)** | Network isolation for override API | Two ports to secure and expose |
 | **503 vs 429 separation** | Clear failure modes for operators | Clients must handle both status codes |
 | **Low-cardinality metrics** | Prometheus stays stable under load | No per-user observability |
-| **Runtime overrides with generation-validated cache** | Cross-replica visibility on next hierarchical read | One extra Redis GET (`config:generation`) per hierarchical check; flat `/check` ignores overrides |
+| **Runtime overrides with generation-validated cache** | No override round trip on a warm hierarchical check | Other replicas see a write within 1 s (background `config:generation` poll); flat `/check` ignores overrides |
 | **Query param user ID (dev only)** | Easy local testing | Spoofable if left enabled in production |
 | **Redis idempotency store** | Fleet-wide duplicate suppression without app changes | Not exactly-once; crash window can re-execute upstream |
 | **409 for in-progress** | Simple client retry contract | Clients must backoff and retry |

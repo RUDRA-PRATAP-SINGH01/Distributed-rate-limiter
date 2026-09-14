@@ -38,7 +38,7 @@ All binaries are env-driven — same image for local, Docker, and production.
 | `ADMIN_HOST` | `127.0.0.1` | Loopback default. Compose sets `0.0.0.0` for port-map. Terraform keeps loopback and does not expose `:8082` on the instance SG. Binding `0.0.0.0` without TLS logs a warning. |
 | `ADMIN_PORT` | `8082` | |
 | `ADMIN_API_KEY` | `dev-key-change-in-prod` | Public placeholder: with `ENABLE_ADMIN_API=true`, startup **refuses** an empty or known dev key unless `INSECURE_DEV_MODE=true` |
-| `OVERRIDE_CACHE_TTL_MS` | `5000` | |
+| `OVERRIDE_CACHE_TTL_MS` | `5000` | Local TTL for override lookups, including "no override". `config:generation` is polled every 1 s (fixed): an admin write applies at once on the replica that took it and within 1 s on the others; the TTL only bounds staleness while that poll fails |
 
 ### Security
 

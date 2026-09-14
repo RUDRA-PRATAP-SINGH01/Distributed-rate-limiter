@@ -6,7 +6,7 @@ Runtime limit overrides are written to Redis via the admin API. Cross-replica co
 
 ## Problem
 
-Admin writes an override on one replica → other limiter replicas must see it immediately, without redeploy. Pub/Sub risks missed messages (network gap, subscriber down); pure TTL wait is slow.
+Admin writes an override on one replica → other limiter replicas must see it quickly, without redeploy, and without adding Redis round trips to every check. Pub/Sub risks missed messages (network gap, subscriber down); pure TTL wait is slow.
 
 ---
 
@@ -22,10 +22,10 @@ sequenceDiagram
   Admin->>Redis: PIPELINE HSET config:user:alice + INCR config:generation
   Note over L1,L2: No pub/sub message
 
-  L2->>Redis: GET config:generation (on next /check_hierarchical)
+  L2->>Redis: GET config:generation (background poll, every 1 s)
   Redis-->>L2: gen=42
   L2->>L2: gen changed → sync.Map Range+Delete (full cache flush)
-  L2->>Redis: HGETALL config:user:alice
+  L2->>Redis: HGETALL config:user:alice (next /check_hierarchical, cache miss)
   Redis-->>L2: new capacity
 ```
 
@@ -47,19 +47,23 @@ func (s *Store) RefreshGeneration(ctx context.Context) {
     gen, err := s.rdb.Get(ctx, generationKey).Int64()
     // Redis error → return without advancing (stale cache persists)
     if gen == s.localGeneration.Load() { return }
-    s.cache.Range(func(k, _ any) bool { s.cache.Delete(k); return true })
     s.localGeneration.Store(gen)
+    s.cache.Range(func(k, _ any) bool { s.cache.Delete(k); return true })
 }
 ```
 
-**Call site:** `effectiveHierarchicalLimits()` — once **before** each `/check_hierarchical`, before reading multiple override levels.
+**Call site:** a background poller, not the request path. `cmd/limiter/main.go` calls `overrideStore.StartGenerationRefresh(override.GenerationRefreshInterval)` at startup (refreshes once at once, then every **1 s**; a constant, not an env var) and stops it on shutdown. Each tick also drops expired cache entries. `effectiveHierarchicalLimits()` only reads the cache.
 
 ### Local cache (`sync.Map`)
 
 - Key: full Redis key (`config:user:alice`)
-- Value: `{cfg, expiry}` — `OVERRIDE_CACHE_TTL_MS` (default **5000 ms**)
+- Value: `{cfg, found, gen, expiry}` — **misses are cached too** (`found=false`), so levels without an override cost no `HGETALL`; TTL `OVERRIDE_CACHE_TTL_MS` (default **5000 ms**)
+- An entry is used only while its `gen` equals the local generation; a lookup that raced a generation change is ignored
 - Generation bump → **entire cache flushed** (not per-key selective)
-- Writer replica (`SetOverride`) also advances generation locally + deletes single key
+- Writer replica (`SetOverride` / `DeleteOverride`) adopts the generation returned by its `INCR`, which invalidates every older entry on that replica at once
+- Redis error on `HGETALL` → defaults for that check, **not cached**; the next check retries Redis
+
+Warm cache: a `/check_hierarchical` makes **zero** override round trips (only the hierarchical Lua `EVAL`). Cold or expired key: one `HGETALL` per level, then cached.
 
 ---
 
@@ -69,9 +73,9 @@ func (s *Store) RefreshGeneration(ctx context.Context) {
 |----------|---------|
 | Redis Pub/Sub broadcast | Rejected — missed messages, extra moving parts |
 | Fixed TTL only | Rejected — up to TTL staleness after write |
-| **Poll `config:generation`** | Chosen — one GET per hierarchical check, deterministic |
+| **Poll `config:generation`** | Chosen — one background GET per second per replica, deterministic |
 
-Trade-off: one extra Redis `GET` per hierarchical request vs instant push.
+Trade-off: another replica's write can take up to one refresh interval (1 s) to apply here, in exchange for no override round trips on the check path.
 
 ---
 
@@ -92,12 +96,12 @@ Admin API `:8082` (`cmd/limiter/admin_api.go`) — `X-API-Key: ADMIN_API_KEY`.
 
 | Guarantee | Detail |
 |-----------|--------|
-| Same replica after write | Immediate (local generation + key delete) |
-| Other replica | Next successful `RefreshGeneration` after admin write |
-| Redis GET failure | Stale cache until next successful refresh or `OVERRIDE_CACHE_TTL_MS` per-key expiry |
-| Not instant global | No cross-replica push; bounded by check frequency |
+| Same replica after write | Immediate (writer adopts the new generation; all older entries ignored) |
+| Other replica | Within one refresh interval (**≤ 1 s**, `override.GenerationRefreshInterval`) while Redis is reachable |
+| Redis GET failure | Stale cache until next successful refresh or `OVERRIDE_CACHE_TTL_MS` per-key expiry (default 5 s) |
+| Not instant global | No cross-replica push; bounded by the poll interval |
 
-**Tests:** `TestOverrideSetVisibleAcrossReplicas` — write on A, `RefreshGeneration` on B → visible (TEST-PROVEN).
+**Tests:** `TestOverrideRefreshLoopPicksUpOtherReplicaWrites` — write and delete on A, manual refresh tick on B → visible (TEST-PROVEN); `TestOverrideMissIsCached` and `TestEffectiveHierarchicalLimits_WarmCacheNoRedis` — warm checks make 0 Redis commands; `TestOverrideLocalWriteDropsOtherReplicasStaleEntries`; `TestOverrideRedisErrorIsNotCachedAsMiss`.
 
 ---
 

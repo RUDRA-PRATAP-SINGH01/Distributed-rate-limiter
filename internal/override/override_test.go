@@ -187,3 +187,154 @@ func TestOverrideSetRespectsContextDeadline(t *testing.T) {
 		t.Fatal("expected SetOverride to return error with expired context")
 	}
 }
+
+// TestOverrideMissIsCached: a level without an override is cached like a hit,
+// so repeated lookups make no Redis round trip.
+func TestOverrideMissIsCached(t *testing.T) {
+	storeA, _, mr := newTestStores(t)
+	defer mr.Close()
+	ctx := context.Background()
+
+	if _, ok := storeA.GetUserOverride(ctx, "user-none"); ok {
+		t.Fatal("unexpected override")
+	}
+	before := mr.CommandCount()
+	for i := 0; i < 50; i++ {
+		if _, ok := storeA.GetUserOverride(ctx, "user-none"); ok {
+			t.Fatal("unexpected override")
+		}
+	}
+	if n := mr.CommandCount() - before; n != 0 {
+		t.Fatalf("warm miss made %d Redis commands, want 0", n)
+	}
+}
+
+// TestOverrideRefreshLoopPicksUpOtherReplicaWrites drives the background
+// refresh with a manual tick: replica B keeps its cached answer until a tick,
+// then sees A's write and A's delete.
+func TestOverrideRefreshLoopPicksUpOtherReplicaWrites(t *testing.T) {
+	storeA, storeB, mr := newTestStores(t)
+	defer mr.Close()
+	ctx := context.Background()
+	uid := "user-tick"
+
+	tick := make(chan time.Time)
+	stop := storeB.startRefreshLoop(tick)
+	defer stop()
+	// The loop receives a tick only between refreshes, so a second send
+	// returns only after the refresh for the first one has finished.
+	waitTick := func() {
+		tick <- time.Now()
+		tick <- time.Now()
+	}
+	waitTick()
+
+	if _, ok := storeB.GetUserOverride(ctx, uid); ok {
+		t.Fatal("unexpected pre-existing override")
+	}
+	if err := storeA.SetOverride(ctx, "user", uid, Config{Capacity: 2, RefillRate: 0.1}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, ok := storeA.GetUserOverride(ctx, uid); !ok || cfg.Capacity != 2 {
+		t.Fatalf("writer replica must see its own write at once, got ok=%v cfg=%+v", ok, cfg)
+	}
+	if _, ok := storeB.GetUserOverride(ctx, uid); ok {
+		t.Fatal("replica B should serve its cached miss until the next tick")
+	}
+
+	waitTick()
+	if cfg, ok := storeB.GetUserOverride(ctx, uid); !ok || cfg.Capacity != 2 {
+		t.Fatalf("replica B expected capacity 2 after tick, got ok=%v cfg=%+v", ok, cfg)
+	}
+
+	if err := storeA.DeleteOverride(ctx, "user", uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := storeA.GetUserOverride(ctx, uid); ok {
+		t.Fatal("writer replica still sees its deleted override")
+	}
+	waitTick()
+	if _, ok := storeB.GetUserOverride(ctx, uid); ok {
+		t.Fatal("replica B still sees deleted override after tick")
+	}
+}
+
+// TestOverrideLocalWriteDropsOtherReplicasStaleEntries: when B writes and then
+// A writes a different key, A's generation jumps past B's write; A must not
+// keep serving its cached copy of B's key.
+func TestOverrideLocalWriteDropsOtherReplicasStaleEntries(t *testing.T) {
+	storeA, storeB, mr := newTestStores(t)
+	defer mr.Close()
+	ctx := context.Background()
+
+	_ = storeA.SetOverride(ctx, "user", "x", Config{Capacity: 5, RefillRate: 1})
+	if cfg, ok := storeA.GetUserOverride(ctx, "x"); !ok || cfg.Capacity != 5 {
+		t.Fatalf("got ok=%v cfg=%+v", ok, cfg)
+	}
+	if _, ok := storeA.GetTenantOverride(ctx, "t"); ok {
+		t.Fatal("unexpected tenant override")
+	}
+
+	_ = storeB.SetOverride(ctx, "user", "x", Config{Capacity: 1, RefillRate: 1})
+	_ = storeB.SetOverride(ctx, "tenant", "t", Config{Capacity: 3, RefillRate: 1})
+	_ = storeA.SetOverride(ctx, "user", "y", Config{Capacity: 9, RefillRate: 1})
+
+	if cfg, ok := storeA.GetUserOverride(ctx, "x"); !ok || cfg.Capacity != 1 {
+		t.Fatalf("replica A kept stale user override: ok=%v cfg=%+v", ok, cfg)
+	}
+	if cfg, ok := storeA.GetTenantOverride(ctx, "t"); !ok || cfg.Capacity != 3 {
+		t.Fatalf("replica A kept stale cached miss: ok=%v cfg=%+v", ok, cfg)
+	}
+}
+
+// TestOverrideRedisErrorIsNotCachedAsMiss: while Redis is down a lookup falls
+// back to defaults, but that failure is not cached, so the override applies as
+// soon as Redis answers again.
+func TestOverrideRedisErrorIsNotCachedAsMiss(t *testing.T) {
+	mr := miniredis.RunT(t)
+	storeA := NewStore(redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1}), 5*time.Second)
+	ctx := context.Background()
+	uid := "user-outage"
+
+	mr.Close()
+	if _, ok := storeA.GetUserOverride(ctx, uid); ok {
+		t.Fatal("expected fallback to defaults while Redis is down")
+	}
+	storeA.refreshTick(ctx) // must not panic or clear state on error
+
+	if err := mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	// Written without a generation bump: only a fresh read can see it.
+	mr.HSet("config:user:"+uid, "capacity", "4", "refill_rate", "1")
+	if cfg, ok := storeA.GetUserOverride(ctx, uid); !ok || cfg.Capacity != 4 {
+		t.Fatalf("Redis error was cached as a miss: ok=%v cfg=%+v", ok, cfg)
+	}
+}
+
+// TestOverrideRefreshTickDropsExpiredEntries: cached misses for IDs that are
+// no longer looked up do not pile up in memory.
+func TestOverrideRefreshTickDropsExpiredEntries(t *testing.T) {
+	mr := miniredis.RunT(t)
+	// TTL 0: every entry is already expired when the tick runs (the
+	// monotonic clock never goes backwards).
+	store := NewStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}), 0)
+	ctx := context.Background()
+
+	for _, id := range []string{"a", "b", "c"} {
+		store.GetUserOverride(ctx, id)
+	}
+	store.refreshTick(ctx)
+	n := 0
+	store.cache.Range(func(_, _ any) bool { n++; return true })
+	if n != 0 {
+		t.Fatalf("expected expired entries to be swept, %d left", n)
+	}
+}
+
+func TestOverrideStartGenerationRefreshStops(t *testing.T) {
+	storeA, _, mr := newTestStores(t)
+	defer mr.Close()
+	stop := storeA.StartGenerationRefresh(time.Hour)
+	stop() // returns only once the poller goroutine has exited
+}

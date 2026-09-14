@@ -42,7 +42,7 @@ Publishing only happy-path guarantees was rejected — the invalid 23-allowed ru
 
 | Property | Guarantee | Bound | Evidence |
 |----------|-----------|-------|----------|
-| **Override visibility** | Admin write visible on next successful `RefreshGeneration` per replica | Not instant cross-replica; not TTL-only | TEST-PROVEN |
+| **Override visibility** | Admin write visible at once on the replica that took it; on other replicas after their next background `RefreshGeneration` | ≤ 1 s (`override.GenerationRefreshInterval`) while Redis is reachable | TEST-PROVEN |
 | **Override staleness on Redis blip** | Old override may persist until TTL if generation GET fails | `OVERRIDE_CACHE_TTL_MS` (default 5 s) | TEST-PROVEN |
 | **Denial cache** | Repeat 429 without Redis re-check | `CACHE_TTL` sidecar env | TEST + BENCHMARK |
 | **Denial cache safety** | Cache never increases admissions | Deny-only serve path | TEST-PROVEN |
@@ -72,7 +72,7 @@ Publishing only happy-path guarantees was rejected — the invalid 23-allowed ru
 ## Tradeoffs
 
 - **Strong quota vs availability:** Fail-closed on Redis errors (503) — no "unlimited mode" by default.
-- **Override cache vs Redis load:** Generation check every hierarchical read — one extra GET for correctness.
+- **Override cache vs Redis load:** Generation polled once per second per replica, not per check; warm hits and misses come from memory (0 override round trips) at the cost of up to 1 s cross-replica staleness.
 - **Denial cache vs freshness:** Cached 429 may outlast refill by TTL — protects Redis, may confuse users who expect immediate retry success.
 - **Async audit vs latency:** Record returns before Redis append completes — quota path not blocked.
 

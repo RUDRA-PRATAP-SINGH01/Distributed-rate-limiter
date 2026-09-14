@@ -110,8 +110,8 @@ type Store struct {
 }
 ```
 
-- `RefreshGeneration` may `Range`+`Delete` entire cache on generation bump.
-- `getOverride` uses load-or-fetch from Redis; concurrent readers safe.
+- `RefreshGeneration` runs on one background goroutine (1 s ticker, `StartGenerationRefresh`); it may `Range`+`Delete` entire cache on generation bump, and each tick deletes expired entries.
+- `getOverride` uses load-or-fetch from Redis and caches misses too; each entry carries the generation it was read under and is ignored once the generation moves, so a fetch that races a refresh cannot re-insert stale data; concurrent readers safe.
 - Generation stored in `atomic.Int64` — lock-free read on hot path.
 
 **Cache key isolation** (hierarchical sidecar):

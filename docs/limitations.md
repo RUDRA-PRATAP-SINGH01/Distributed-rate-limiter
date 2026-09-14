@@ -31,7 +31,7 @@ Authoritative list of what this system **does not** guarantee.
 |------------|--------|----------|
 | Hierarchical path only | `/check` flat path ignores Redis overrides | SOURCE-PROVEN |
 | Generation refresh failure | If `GET config:generation` fails, local cache may remain until TTL (`OVERRIDE_CACHE_TTL_MS`) | SOURCE-PROVEN |
-| Not instant global | Cross-replica visibility on **next successful** `RefreshGeneration` after admin write | TEST + RUNTIME |
+| Not instant global | Cross-replica visibility after the **next successful** background `RefreshGeneration` (every 1 s) after admin write | TEST + RUNTIME |
 
 ---
 

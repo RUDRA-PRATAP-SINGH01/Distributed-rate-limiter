@@ -128,7 +128,7 @@ Limiter shutdown sequence (`cmd/limiter/main.go`):
 
 1. **FAIL_OPEN=true on sidecar:** Limiter errors forward to upstream — explicit escape hatch, breaks invariant.
 2. **Denial cache + wrong key:** Mitigated by hierarchical pipe-separated cache keys.
-3. **Override cache after generation GET failure:** Bounded staleness up to TTL — may temporarily under-enforce new lower caps.
+3. **Override cache staleness:** Another replica's write applies here within one 1 s generation poll; after a generation GET failure, bounded staleness up to TTL — may temporarily under-enforce new lower caps.
 4. **Audit shutdown timeout:** Redis close skipped; workers may still run — logged, not silent.
 5. **Polluted runtime test:** 60-concurrent multi-sidecar run during outage recovery once showed 23 allowed — documented invalid in `final-benchmark-report.md` §10.
 

@@ -20,7 +20,7 @@ Only Redis Lua provides the fleet-wide admission count. Process-local optimizati
 | Scenario | Expected | Evidence |
 |----------|----------|----------|
 | 60 concurrent, 2 sidecars, 1 user, cap=10 | ≤10 allowed, rest 429 | RUNTIME-PROVEN |
-| Override write on replica A visible on B | After `RefreshGeneration` | TEST-PROVEN |
+| Override write on replica A visible on B | After B's next background `RefreshGeneration` (≤ 1 s) | TEST-PROVEN |
 | CB half-open, 64 concurrent /check | ≤3 admitted, rest 503 | RUNTIME-PROVEN |
 | 40 parallel idempotent POSTs, 2 sidecars | 1×200, 39×409 | RUNTIME-PROVEN |
 
@@ -76,16 +76,18 @@ Documented in `docs/benchmarks/final-benchmark-report.md` §10:
 `internal/override/override.go`:
 
 - Monotonic `config:generation` incremented on every `SetOverride` / `DeleteOverride` (pipeline with `HSET`/`DEL`).
-- Each limiter replica calls `RefreshGeneration` before reading overrides on `/check_hierarchical`.
-- Local `sync.Map` cache cleared when generation advances.
+- Each limiter replica runs `RefreshGeneration` in the background every 1 s (`StartGenerationRefresh`, `override.GenerationRefreshInterval`), not per request.
+- Local `sync.Map` cache (hits and misses) cleared when generation advances; the replica that took the write invalidates its own cache at once.
+- Staleness bound: another replica's write is visible here within one refresh interval (≤ 1 s) while Redis is reachable.
 
 **Tests** (`override_test.go`):
 
 - `TestOverrideSetVisibleAcrossReplicas` — write on store A, `RefreshGeneration` on B → visible (TEST-PROVEN).
 - `TestOverrideDeleteVisibleAcrossReplicas` — delete propagates (TEST-PROVEN).
+- `TestOverrideRefreshLoopPicksUpOtherReplicaWrites` — B keeps its cached answer until a refresh tick, then sees A's write and delete (TEST-PROVEN).
 - `TestOverrideRedisInterruptionDoesNotPermanentStaleCache` — Redis blip during refresh → bounded TTL staleness (TEST-PROVEN).
 
-**Runtime:** Admin capacity bump visible on next hierarchical check per replica — not after fixed 5 s wait (`OVERRIDE_CACHE_TTL_MS` bounds read amplification only).
+**Runtime:** Admin capacity bump visible on the next hierarchical check on the replica that took the write, and within 1 s on the others — not after a fixed 5 s wait (`OVERRIDE_CACHE_TTL_MS` bounds read amplification, and staleness only while the generation poll fails).
 
 ### Circuit breaker: 3/61 at half-open
 
@@ -122,7 +124,7 @@ Result snapshot (`a1de9ec`): actual **429 RPS**, p99 **7.28 ms**, 106×200 / 29,
 
 ## Failure modes
 
-1. **Stale override after admin write:** Replica missed `RefreshGeneration` (Redis GET failure) → old cap until TTL.
+1. **Stale override after admin write:** Up to 1 s on other replicas; if a replica's `RefreshGeneration` fails (Redis GET failure) → old cap until TTL.
 2. **Denial cache on both replicas:** User sees 429 from cache on both — consistent deny, not over-admit.
 3. **Split limiter replicas:** Both talk to same Redis — OK; different Redis would break all invariants.
 4. **Running proofs during failover:** Invalid results (see 23-allowed polluted run).

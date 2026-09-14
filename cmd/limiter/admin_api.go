@@ -214,6 +214,8 @@ func getOverrideByLevel(ctx context.Context, store *override.Store, level, id st
 
 // effectiveHierarchicalLimits merges static env defaults with Redis overrides.
 // Each level is evaluated independently in Lua; this function only supplies the numbers.
+// Overrides come from the store's local cache (kept current by its background
+// generation refresh), so a warm cache adds no Redis round trip here.
 func effectiveHierarchicalLimits(ctx context.Context, cfg Config, store *override.Store, tenantID, userID, endpoint string) ([]int, []float64) {
 	globalCap, globalRate := cfg.GlobalCapacity, cfg.GlobalRefillRate
 	tenantCap, tenantRate := cfg.TenantCapacity, cfg.TenantRefillRate
@@ -221,7 +223,6 @@ func effectiveHierarchicalLimits(ctx context.Context, cfg Config, store *overrid
 	endpointCap, endpointRate := cfg.EndpointCapacity, cfg.EndpointRefillRate
 
 	if store != nil {
-		store.RefreshGeneration(ctx)
 		if ov, ok := store.GetGlobalOverride(ctx); ok {
 			globalCap, globalRate = ov.Capacity, ov.RefillRate
 		}

@@ -277,3 +277,47 @@ func TestAdminAPI_OversizedBodyRejected(t *testing.T) {
 		}
 	}
 }
+
+// TestEffectiveHierarchicalLimits_WarmCacheNoRedis: with no overrides set and a
+// warm cache, merging overrides for a hierarchical check makes no Redis call
+// (no per-request GET config:generation, no HGETALL per level).
+func TestEffectiveHierarchicalLimits_WarmCacheNoRedis(t *testing.T) {
+	fixture, cleanup := newTestFixture(t, nil)
+	defer cleanup()
+	ctx := context.Background()
+
+	want, _ := effectiveHierarchicalLimits(ctx, fixture.cfg, overrideStore, "acme", "alice", "/api")
+	before := fixture.mr.CommandCount()
+	for i := 0; i < 20; i++ {
+		caps, _ := effectiveHierarchicalLimits(ctx, fixture.cfg, overrideStore, "acme", "alice", "/api")
+		if len(caps) != len(want) || caps[0] != want[0] || caps[3] != want[3] {
+			t.Fatalf("caps changed: %v vs %v", caps, want)
+		}
+	}
+	if n := fixture.mr.CommandCount() - before; n != 0 {
+		t.Fatalf("20 warm checks made %d override Redis commands, want 0", n)
+	}
+
+	// An admin write on this replica is visible on the next check, and the
+	// delete reverts it, without waiting for a refresh tick.
+	do := func(method, body string) {
+		req, _ := http.NewRequest(method, fixture.adminURL+"/admin/limits/user/alice", strings.NewReader(body))
+		req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("%s: expected 204, got %d", method, resp.StatusCode)
+		}
+	}
+	do(http.MethodPost, `{"capacity":3,"refill_rate":0.5}`)
+	if caps, _ := effectiveHierarchicalLimits(ctx, fixture.cfg, overrideStore, "acme", "alice", "/api"); caps[2] != 3 {
+		t.Fatalf("user capacity after override = %d, want 3", caps[2])
+	}
+	do(http.MethodDelete, "")
+	if caps, _ := effectiveHierarchicalLimits(ctx, fixture.cfg, overrideStore, "acme", "alice", "/api"); caps[2] != fixture.cfg.UserCapacity {
+		t.Fatalf("user capacity after delete = %d, want default %d", caps[2], fixture.cfg.UserCapacity)
+	}
+}

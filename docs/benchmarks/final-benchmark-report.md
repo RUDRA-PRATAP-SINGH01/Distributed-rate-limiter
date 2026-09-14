@@ -233,7 +233,7 @@ go build ./...                      PASS
 1. **Single Redis master** — throughput knee ~800–900 RPS for sliding window on this hardware; not Redis Cluster.
 2. **Hierarchical 4-key Lua** — not Redis Cluster hash-tag safe.
 3. **Idempotency** — duplicate upstream possible after crash + lease reclaim.
-4. **Override refresh** — one `GET config:generation` per hierarchical check; Redis read failure → bounded TTL staleness.
+4. **Override refresh** — `config:generation` is polled every 1 s per replica (no per-check GET; warm override lookups, including misses, are served from memory); another replica's write applies within 1 s; Redis read failure → bounded TTL staleness. Numbers in this report predate that change.
 5. **Process-local** denial cache — safe for quota; not cross-replica.
 6. **Benchmarks** — localhost Docker ports; production network will differ.
 7. **No exactly-once** side-effect guarantee.
