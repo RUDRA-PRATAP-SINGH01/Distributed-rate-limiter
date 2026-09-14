@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	urlpath "path"
+	"strings"
 	"time"
 
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/audit"
@@ -12,6 +14,39 @@ import (
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/telemetry"
 	"go.opentelemetry.io/otel/attribute"
 )
+
+// maxEndpointKeyLen bounds the route key so a crafted path cannot grow Redis keys.
+const maxEndpointKeyLen = 64
+
+// endpointRouteKey reduces the endpoint the caller sent (the sidecar sends the
+// raw request path) to a bounded route key: the first path segment with a
+// leading slash ("/items/42?x=1" -> "/items"), "/" for the root. The limiter
+// has no route table, so /items/1 and /items/2 share one bucket and a client
+// cannot mint a Redis key per ID. Admins address endpoint overrides by this
+// key ("<tenant>|/items"). Dot segments are resolved first, so "/a/../b" is
+// "/b" and cannot escape into another route's bucket by spelling.
+func endpointRouteKey(raw string) string {
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		raw = raw[:i]
+	}
+	seg := strings.TrimPrefix(urlpath.Clean("/"+raw), "/")
+	if i := strings.IndexByte(seg, '/'); i >= 0 {
+		seg = seg[:i]
+	}
+	if seg == "" {
+		return "/"
+	}
+	seg = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '_'
+		}
+		return r
+	}, strings.ToValidUTF8(seg, "_"))
+	if len(seg) > maxEndpointKeyLen {
+		seg = strings.ToValidUTF8(seg[:maxEndpointKeyLen], "")
+	}
+	return "/" + seg
+}
 
 // hierarchicalKeys returns the global, tenant, user and endpoint bucket keys.
 // User and endpoint buckets are tenant-scoped so the same user ID in two tenants
@@ -152,6 +187,7 @@ func hierarchicalCheckHandler(cfg Config) http.HandlerFunc {
 		if endpoint == "" {
 			endpoint = "default"
 		}
+		endpoint = endpointRouteKey(endpoint)
 
 		if !checkRedisCircuit(ctx, w, span) {
 			elapsed := time.Since(start).Seconds()

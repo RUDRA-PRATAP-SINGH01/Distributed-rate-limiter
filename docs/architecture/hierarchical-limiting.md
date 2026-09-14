@@ -27,7 +27,7 @@ flowchart TB
 | 2 User | `rate:user:{tenantID}\|{userID}` | `USER_*` env | `config:user:{tenantID\|userID}` |
 | 3 Endpoint | `rate:endpoint:{tenantID}\|{endpoint}` | `ENDPOINT_*` env | `config:endpoint:{tenant\|endpoint}` |
 
-`tenantID` / `userID` come from headers (`identity` package); endpoint is the query param `?endpoint=/api/v1/foo`.
+`tenantID` / `userID` come from headers (`identity` package); endpoint is the query param `?endpoint=/items/42` (the sidecar sends the request path), reduced by the limiter to a route key before it is used (see below).
 
 ---
 
@@ -37,8 +37,10 @@ The user and endpoint buckets are **tenant-scoped** (`hierarchicalKeys` in `cmd/
 
 ```
 rate:user:{tenantID}|{userID}
-rate:endpoint:{tenantID}|{path}
+rate:endpoint:{tenantID}|{route}
 ```
+
+**Route key.** The limiter (`endpointRouteKey` in `cmd/limiter/check_handlers.go`) turns the `endpoint` value into a bounded route key: query string and fragment dropped, dot segments resolved, then the first path segment with a leading slash, at most 64 bytes (`/items/42?x=1` becomes `/items`, `/` stays `/`, an empty value is `/default`). `/items/1` and `/items/2` therefore spend one endpoint bucket, `/orders/1` another, and a client cannot create a Redis key per ID. The limiter has no route table, so two routes under the same first segment (`/api/login`, `/api/search`) also share a bucket. Endpoint overrides are addressed by the route key: `POST /admin/limits/endpoint/acme%7C%2Fitems` limits every `/items/...` path for tenant `acme`. An override stored for a deeper path such as `acme|/items/42` never matches. Upgrade: buckets keyed by raw path are left to expire on their TTL; new route-keyed buckets start fresh.
 
 The same user ID in two tenants does **not** share a user bucket, and two tenants with the same path (`/api/login`) do **not** share an endpoint bucket. `|` is the separator because tenant IDs may contain `:` but never `|` (`identity.ValidateID`), so tenant `a:b` + user `c` and tenant `a` + user `b:c` stay distinct. The user and endpoint override IDs use the same `tenantID + "|" + id` form (`override.UserOverrideID`, `override.EndpointOverrideID`), so an override for tenant `acme`'s `alice` never changes tenant `globex`'s `alice`. User IDs may contain `|` (`identity.ValidateUserID`); the key stays unambiguous because the first `|` ends the tenant.
 
@@ -46,7 +48,7 @@ The same user ID in two tenants does **not** share a user bucket, and two tenant
 
 **Override upgrade note:** user overrides moved from `config:user:{userID}` (applied to that user in every tenant) to `config:user:{tenantID}|{userID}`. Old keys are **not migrated and are ignored** after the upgrade: there is no way to know which tenant an unscoped override was meant for, and copying it into every tenant would keep the cross-tenant leak. Before deploying, list them (`SCAN 0 MATCH config:user:* COUNT 1000`; a key with no `|` after `config:user:` is legacy), re-apply each one for the tenants it should cover, then delete the old key. `/admin/limits/user/<id>` without a `|` now returns `400`, so old scripts fail loudly instead of writing an override nothing reads.
 
-Admin path examples: `POST /admin/limits/user/acme%7Calice` (tenant `acme`, user `alice`; split on the first `|`, so `acme%7Cauth0%7Cabc` is user `auth0|abc`), `POST /admin/limits/user/default%7Calice` (requests without `X-Tenant-ID`, and flat `/check`), `POST /admin/limits/endpoint/default%7C%2Fapi%2Fv1%2Fresource`. The path after the prefix is the override ID verbatim, trailing slash included: `.../endpoint/acme%7C%2F` is the override for endpoint `/`, and `/api/` and `/api` are different endpoints.
+Admin path examples: `POST /admin/limits/user/acme%7Calice` (tenant `acme`, user `alice`; split on the first `|`, so `acme%7Cauth0%7Cabc` is user `auth0|abc`), `POST /admin/limits/user/default%7Calice` (requests without `X-Tenant-ID`, and flat `/check`), `POST /admin/limits/endpoint/default%7C%2Fapi`. The path after the prefix is the override ID verbatim, trailing slash included: `.../endpoint/acme%7C%2F` is the override for endpoint `/`, and an endpoint override must name a route key (`/api`, not `/api/v1/resource`).
 
 In sidecar hierarchical mode, the denial cache key is also scoped to `tenant + user + path` (`cmd/sidecar/main.go` — `cacheKey`).
 

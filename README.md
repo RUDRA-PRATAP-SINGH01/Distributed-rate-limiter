@@ -430,7 +430,7 @@ This prevents partial commits — you cannot consume a user token if the tenant 
 | Global | `rate:global` | 1,000,000 | 10,000/sec |
 | Tenant | `rate:tenant:{id}` | 100,000 | 1,000/sec |
 | User | `rate:user:{tenant}\|{id}` | 100 | 1/sec |
-| Endpoint | `rate:endpoint:{tenant}\|{path}` | 10 | 0.5/sec |
+| Endpoint | `rate:endpoint:{tenant}\|{route}` (first path segment, e.g. `/items`) | 10 | 0.5/sec |
 
 User and endpoint buckets are scoped to the tenant, so the same user ID in two tenants never shares quota. The separator is `|` because tenant IDs may contain `:` but never `|`.
 

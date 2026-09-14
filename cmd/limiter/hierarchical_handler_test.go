@@ -66,7 +66,7 @@ func TestHierarchicalHandler_Basic(t *testing.T) {
 	}
 
 	// 3. Namespace isolation: another user or endpoint under the same tenant should still have budget
-	reqOther, err := http.NewRequest(http.MethodGet, fixture.mainURL+"/check_hierarchical?endpoint=/api/v2/other", nil)
+	reqOther, err := http.NewRequest(http.MethodGet, fixture.mainURL+"/check_hierarchical?endpoint=/other/v2/thing", nil)
 	if err != nil {
 		t.Fatalf("failed to create request: %v", err)
 	}
@@ -109,9 +109,9 @@ func TestHierarchicalHandler_DefaultFallbacks(t *testing.T) {
 		t.Fatalf("expected HTTP 200 OK with defaults, got %d", resp.StatusCode)
 	}
 
-	// Verify default keys exist in Redis: rate:tenant:default, rate:user:default|<user> and rate:endpoint:default|default
+	// Verify default keys exist in Redis: rate:tenant:default, rate:user:default|<user> and rate:endpoint:default|/default
 	existsTenant, _ := fixture.rdb.Exists(context.Background(), "rate:tenant:default").Result()
-	existsEndpoint, _ := fixture.rdb.Exists(context.Background(), "rate:endpoint:default|default").Result()
+	existsEndpoint, _ := fixture.rdb.Exists(context.Background(), "rate:endpoint:default|/default").Result()
 	existsUser, _ := fixture.rdb.Exists(context.Background(), "rate:user:default|user-default-hier").Result()
 
 	if existsTenant == 0 {
@@ -121,7 +121,7 @@ func TestHierarchicalHandler_DefaultFallbacks(t *testing.T) {
 		t.Error("expected user key 'rate:user:default|user-default-hier' to exist in Redis")
 	}
 	if existsEndpoint == 0 {
-		t.Error("expected endpoint key 'rate:endpoint:default|default' to exist in Redis")
+		t.Error("expected endpoint key 'rate:endpoint:default|/default' to exist in Redis")
 	}
 }
 

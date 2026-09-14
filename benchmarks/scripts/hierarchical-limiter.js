@@ -33,7 +33,7 @@ export const options = {
 
 export function hit() {
   const userId = `hier_${__VU}_${__ITER}`;
-  const endpoint = `/api/bench/${__VU % 10}`;
+  const endpoint = `/bench${__VU % 10}/item`;
   http.get(`${BASE}/check_hierarchical?endpoint=${encodeURIComponent(endpoint)}`, {
     headers: {
       'X-Internal-API-Key': API_KEY,

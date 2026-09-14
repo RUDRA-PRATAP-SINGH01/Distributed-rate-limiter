@@ -54,7 +54,7 @@ audit:*         — events + indexes (HASH + ZSET)
 | `rate:global` | HASH | `hierarchical.lua` | level 0 |
 | `rate:tenant:{tenantID}` | HASH | same | level 1 |
 | `rate:user:{tenantID}\|{userID}` | HASH | same | level 2 (tenant-scoped) |
-| `rate:endpoint:{tenantID}\|{path}` | HASH | same | level 3 (tenant-scoped) |
+| `rate:endpoint:{tenantID}\|{route}` | HASH | same | level 3 (tenant-scoped) |
 
 TTL: `EXPIRE 3600` on hierarchical/token keys (idle eviction).
 

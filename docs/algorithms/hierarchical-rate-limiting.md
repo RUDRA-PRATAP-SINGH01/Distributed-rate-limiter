@@ -48,7 +48,7 @@ One four-key script is the production design.
 | Global | `rate:global` | Shared across all traffic |
 | Tenant | `rate:tenant:{tenantID}` | Per-tenant bucket |
 | User | `rate:user:{tenantID}\|{userID}` | Per-user within tenant |
-| Endpoint | `rate:endpoint:{tenantID}\|{path}` | Per-route cap within tenant |
+| Endpoint | `rate:endpoint:{tenantID}\|{route}` | Per-route cap within tenant (route = first path segment, e.g. `/items` for `/items/42`) |
 
 Constructed by `hierarchicalKeys` in `cmd/limiter/check_handlers.go`:
 
