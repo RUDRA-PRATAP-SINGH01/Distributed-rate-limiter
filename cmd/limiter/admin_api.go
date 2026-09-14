@@ -72,14 +72,35 @@ func registerLimitRoutes(mux *http.ServeMux, cfg Config, store *override.Store, 
 	}
 
 	mux.HandleFunc(prefix, func(w http.ResponseWriter, r *http.Request) {
+		// No trailing-slash trimming: "acme|/" is the override for endpoint "/",
+		// and "alice/" must fail ID validation instead of silently meaning "alice".
 		id := strings.TrimPrefix(r.URL.Path, prefix)
-		id = strings.TrimSuffix(id, "/")
 		if id == "" {
 			http.Error(w, "missing id", http.StatusBadRequest)
 			return
 		}
 		handleLimitOverride(w, r, cfg.AdminAPIKey, store, level, id, defaultCfg)
 	})
+}
+
+// maxAdminBodyBytes caps admin JSON request bodies; real payloads are a few
+// dozen bytes, so anything larger is a mistake or an attempt to exhaust memory.
+const maxAdminBodyBytes = 64 << 10
+
+// decodeAdminJSON decodes a size-capped admin request body into v. On failure it
+// writes 413 (body over maxAdminBodyBytes) or 400 (invalid JSON) and returns false.
+func decodeAdminJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)).Decode(v)
+	if err == nil {
+		return true
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+	} else {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	}
+	return false
 }
 
 func validateOverrideID(level, id string) error {
@@ -126,8 +147,7 @@ func handleLimitOverride(
 		json.NewEncoder(w).Encode(cfg)
 	case http.MethodPost:
 		var newCfg override.Config
-		if err := json.NewDecoder(r.Body).Decode(&newCfg); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+		if !decodeAdminJSON(w, r, &newCfg) {
 			return
 		}
 		if newCfg.Capacity <= 0 {

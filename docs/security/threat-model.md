@@ -38,7 +38,7 @@
 | Anonymous quota consumption | `auth.RequireAPIKey` on `/check` (`INTERNAL_API_KEY`); startup refuses an empty/dev key |
 | Quota bypass via query flag | None exists: `?idempotent_replay=true` removed (C-05); every `/check*` call consumes quota |
 | Cross-tenant quota sharing | User/endpoint buckets keyed `rate:user:{tenant}\|{user}`, `rate:endpoint:{tenant}\|{endpoint}` |
-| Admin API abuse | `ADMIN_API_KEY` on admin routes; separate port `:8082`; startup refuses an empty/dev key while admin is enabled |
+| Admin API abuse | `ADMIN_API_KEY` on admin routes; separate port `:8082`; startup refuses an empty/dev key while admin is enabled; admin JSON bodies are capped at 64 KiB (`413` above that, nothing written) |
 | User ID spoofing via query | `ALLOW_QUERY_USER_ID=false` in prod; header-only identity |
 | Redis key / hash-tag injection via IDs | `ResolveUserID` runs `identity.ValidateUserID` and `ResolveTenantID` runs `identity.ValidateID` (max 128 bytes; letters/digits/marks/`-_.:@+`, plus `\|` for user IDs only); anything else is 400 before Redis. Admin `/admin/limits/{user,tenant}/<id>` uses the same check after the admin key check. Rotating *valid* IDs still mints fresh buckets (C-01) |
 | Timing & length attack on API keys | `auth.SecureCompare` (SHA-256 pre-hashed constant-time compare) in `internal/auth/middleware.go` |

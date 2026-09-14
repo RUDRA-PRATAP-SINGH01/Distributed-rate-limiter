@@ -86,8 +86,7 @@ func registerRoutingRoutes(mux *http.ServeMux, cfg Config, rdb redis.UniversalCl
 				Weight  *int  `json:"weight"`
 				Enabled *bool `json:"enabled"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				http.Error(w, "invalid json", http.StatusBadRequest)
+			if !decodeAdminJSON(w, r, &body) {
 				return
 			}
 			if body.Weight != nil {

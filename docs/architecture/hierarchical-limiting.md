@@ -44,7 +44,7 @@ The same user ID in two tenants does **not** share a user bucket, and two tenant
 
 **Upgrade note:** the key change from `rate:user:{userID}` / `rate:endpoint:{path}` to the tenant-scoped form starts every user and endpoint bucket fresh on deploy (old keys expire on their own TTL). While old and new limiter replicas run side by side, each version spends its own bucket, so a user or endpoint can be admitted up to 2x its quota for the rollout window. Use a recreate (stop-then-start) deploy, or keep the rollout short, if that burst matters. The tenant bucket key is unchanged. Flat `/check` token buckets moved from `rate:{userID}` to `rate:flat:{userID}` (a user named `global` or `tenant:acme` used to share the hierarchical bucket), so they also start fresh once.
 
-Admin path example: `POST /admin/limits/endpoint/default%7C%2Fapi%2Fv1%2Fresource`
+Admin path example: `POST /admin/limits/endpoint/default%7C%2Fapi%2Fv1%2Fresource`. The path after the prefix is the override ID verbatim, trailing slash included: `.../endpoint/acme%7C%2F` is the override for endpoint `/`, and `/api/` and `/api` are different endpoints.
 
 In sidecar hierarchical mode, the denial cache key is also scoped to `tenant + user + path` (`cmd/sidecar/main.go` — `cacheKey`).
 

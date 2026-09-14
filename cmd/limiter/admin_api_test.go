@@ -146,6 +146,8 @@ func TestAdminAPI_InvalidOverrideIDRejected(t *testing.T) {
 		{"tenant", "t%7Bx%7D"},
 		{"tenant", "t%20x"},
 		{"tenant", "t%7Cx"}, // '|' ends the tenant in keys; user IDs may contain it
+		{"user", "alice/"},  // a trailing slash is part of the ID, not silently dropped
+		{"tenant", "acme/"},
 	}
 	for _, tt := range tests {
 		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
@@ -198,5 +200,80 @@ func TestAdminAPI_InvalidOverrideIDRejected(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent || !fixture.mr.Exists("config:user:auth0|abc") {
 		t.Fatalf("IdP-subject user override: status %d, keys %v", resp.StatusCode, fixture.mr.Keys())
+	}
+}
+
+// TestAdminAPI_RootEndpointOverrideRoundTrip: the override ID for endpoint "/"
+// ends in a slash ("acme|/"), so the handler must not trim it away.
+func TestAdminAPI_RootEndpointOverrideRoundTrip(t *testing.T) {
+	fixture, cleanup := newTestFixture(t, nil)
+	defer cleanup()
+
+	do := func(method, path, body string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(method, fixture.adminURL+path, bytes.NewBufferString(body))
+		req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+
+	for _, path := range []string{"/admin/limits/endpoint/acme%7C/", "/admin/limits/endpoint/acme%7C%2F"} {
+		if resp := do(http.MethodPost, path, `{"capacity":7,"refill_rate":0.5}`); resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("POST %s: expected 204, got %d", path, resp.StatusCode)
+		}
+		if !fixture.mr.Exists("config:endpoint:acme|/") || fixture.mr.Exists("config:endpoint:acme|") {
+			t.Fatalf("POST %s: expected key config:endpoint:acme|/, got %v", path, fixture.mr.Keys())
+		}
+
+		resp := do(http.MethodGet, path, "")
+		var got struct {
+			Capacity int `json:"capacity"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&got)
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Override-Applied") != "true" || got.Capacity != 7 {
+			t.Fatalf("GET %s: status %d applied %q capacity %d", path, resp.StatusCode, resp.Header.Get("X-Override-Applied"), got.Capacity)
+		}
+
+		// The check path reads the same override for endpoint "/".
+		caps, _ := effectiveHierarchicalLimits(context.Background(), fixture.cfg, overrideStore, "acme", "alice", "/")
+		if caps[3] != 7 {
+			t.Fatalf("hierarchical endpoint capacity for acme / = %d, want 7", caps[3])
+		}
+
+		if resp := do(http.MethodDelete, path, ""); resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("DELETE %s: expected 204, got %d", path, resp.StatusCode)
+		}
+		if fixture.mr.Exists("config:endpoint:acme|/") {
+			t.Fatalf("DELETE %s left config:endpoint:acme|/ behind", path)
+		}
+	}
+}
+
+// TestAdminAPI_OversizedBodyRejected: admin JSON bodies are capped, so one
+// large POST cannot make the limiter buffer it, and nothing reaches Redis.
+func TestAdminAPI_OversizedBodyRejected(t *testing.T) {
+	fixture, cleanup := newTestFixture(t, nil)
+	defer cleanup()
+
+	// Valid JSON with a capacity, padded past the cap by an unknown field.
+	body := `{"capacity":5,"pad":"` + strings.Repeat("x", maxAdminBodyBytes) + `"}`
+	for _, path := range []string{"/admin/limits/user/alice", "/admin/limits/global/", "/admin/routing/gateways/gw1"} {
+		req, _ := http.NewRequest(http.MethodPost, fixture.adminURL+path, strings.NewReader(body))
+		req.Header.Set("X-API-Key", fixture.cfg.AdminAPIKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST %s: expected 413, got %d", path, resp.StatusCode)
+		}
+		if keys := fixture.mr.Keys(); len(keys) != 0 {
+			t.Fatalf("POST %s: oversized body must not touch Redis, found keys %v", path, keys)
+		}
 	}
 }
