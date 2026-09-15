@@ -39,24 +39,24 @@ rate:global, rate:tenant:*, rate:user:*, rate:endpoint:* — hierarchical bucket
 sw:*            — sliding window (ZSET)
 config:*        — runtime overrides (HASH)
 config:generation — monotonic invalidation counter (STRING/int)
-idem:*          — idempotency metadata + body (HASH + STRING)
-cb:*            — circuit breaker state (HASH)
+idem:{scope}:meta:*, idem:{scope}:body:* — idempotency metadata + body (HASH + STRING)
+cb:*            — circuit breaker state (HASH, 86400s idle TTL)
 route:*         — gateway registry + metrics (HASH + SET)
-audit:*         — events + indexes (HASH + ZSET)
+audit:{audit}:* — events + indexes (HASH + ZSET + STRING, hash-tagged)
 ```
 
 ### Rate limiting
 
 | Key | Type | Script | Handler |
 |-----|------|--------|---------|
-| `rate:{userID}` | HASH `tokens`, `last_refill` | `token_bucket.lua` | `/check` flat |
+| `rate:flat:{userID}` | HASH `tokens`, `last_refill` | `token_bucket.lua` | `/check` flat |
 | `sw:{userID}` | ZSET (ts → id) | `sliding_window.lua` | `/check` when `ALGORITHM=sliding` |
 | `rate:global` | HASH | `hierarchical.lua` | level 0 |
 | `rate:tenant:{tenantID}` | HASH | same | level 1 |
 | `rate:user:{tenantID}\|{userID}` | HASH | same | level 2 (tenant-scoped) |
 | `rate:endpoint:{tenantID}\|{route}` | HASH | same | level 3 (tenant-scoped) |
 
-TTL: `EXPIRE 3600` on hierarchical/token keys (idle eviction).
+TTL: `bucket_ttl_sec(capacity, refill_rate)` = `ceil(capacity / refill_rate)` clamped to `[1, 86400]` seconds on token-bucket and hierarchical keys (`L-02`); `windowSec` (min 1s) on sliding-window keys.
 
 ### Configuration
 
@@ -72,8 +72,8 @@ TTL: `EXPIRE 3600` on hierarchical/token keys (idle eviction).
 
 | Key | Purpose |
 |-----|---------|
-| `idem:{scope}:{key}` | HASH — status, hash, fence_token, lock_until, response |
-| `idem:body:{scope}:{key}` | STRING — large bodies (> inline threshold) |
+| `idem:{scope}:meta:{key}` | HASH — status, hash, fence_token, lock_until, response |
+| `idem:{scope}:body:{key}` | STRING — large bodies (> inline threshold) |
 
 Scope = first 16 bytes (hex) of `SHA256(tenant|user)`.
 
@@ -81,7 +81,7 @@ Scope = first 16 bytes (hex) of `SHA256(tenant|user)`.
 
 | Key | Example targets |
 |-----|-----------------|
-| `cb:{target}` | `redis`, `central-limiter`, `{gatewayID}` |
+| `cb:{target}` | `central-limiter`, `{gatewayID}` (`cb:redis` uses in-process `LocalStore`) |
 
 ### Routing
 
@@ -94,11 +94,11 @@ Scope = first 16 bytes (hex) of `SHA256(tenant|user)`.
 
 | Key | Type |
 |-----|------|
-| `audit:event:{uuid}` | HASH |
-| `audit:idx:ts` | ZSET (time index) |
-| `audit:idx:tenant:{id}` | ZSET |
-| `audit:idx:user:{id}` | ZSET |
-| `audit:idx:req:{requestID}` | STRING → event id |
+| `audit:{audit}:event:{uuid}` | HASH |
+| `audit:{audit}:idx:ts` | ZSET (time index) |
+| `audit:{audit}:idx:tenant:{id}` | ZSET |
+| `audit:{audit}:idx:user:{id}` | ZSET (capped at 1000) |
+| `audit:{audit}:idx:req:{requestID}` | STRING → event id |
 
 ---
 
@@ -162,5 +162,4 @@ With `OTEL_ENABLED=true`, `telemetry.InstrumentRedis(rdb)` — Redis commands tr
 | `internal/redis/client.go` | Factory + timeout application |
 | `internal/redis/timeouts.go` | Defaults + env resolution |
 | `internal/redis/config.go` | Mode, pool, env loading |
-| `internal/redis/health.go` | Ping helper |
-| `docs/diagrams/redis-layout.md` | Visual key layout |
+| `internal/redis/health.go` | Ping and replication INFO helper |

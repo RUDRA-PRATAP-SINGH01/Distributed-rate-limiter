@@ -22,20 +22,21 @@ flowchart TB
     subgraph Middleware["Per-handler pipeline"]
         AUTH[auth.RequireAPIKey INTERNAL_API_KEY]
         CIR[checkRedisCircuit]
+        CBK[(cb:redis LocalStore)]
         ALG[Algorithm Allow]
         AUD[recordAudit]
         AUTH --> CIR --> ALG --> AUD
+        CIR --> CBK
     end
 
     subgraph Algorithms["internal/limiter"]
-        TB[RedisAtomicTokenBucket<br/>rate:userID]
+        TB[RedisAtomicTokenBucket<br/>rate:flat:userID]
         SW[RedisSlidingWindow<br/>sw:userID]
         HL[HierarchicalLimiter<br/>4 keys one Lua]
     end
 
     subgraph Redis["Redis"]
         QUOTA[(quota keys)]
-        CBK[(cb:redis)]
         OVR[(override keys)]
         AUDK[(audit indexes)]
     end
@@ -52,7 +53,6 @@ flowchart TB
     TB --> QUOTA
     SW --> QUOTA
     HL --> QUOTA
-    CIR --> CBK
     ADM --> OVR
     HIER --> OVR
     AUD --> AUDK
@@ -62,7 +62,7 @@ flowchart TB
 
 | Value | Implementation | Redis key pattern | Semantics |
 |-------|----------------|-------------------|-----------|
-| `token` (default) | `RedisAtomicTokenBucket` | `rate:{userID}` | Continuous refill + deduct |
+| `token` (default) | `RedisAtomicTokenBucket` | `rate:flat:{userID}` | Continuous refill + deduct |
 | `sliding` | `RedisSlidingWindow` | `sw:{userID}` | Sliding-window log (ZSET of request timestamps); no reset instant |
 | hierarchical (flag) | `HierarchicalLimiter` | `rate:global`, `rate:tenant:*`, `rate:user:{tenant}\|{user}`, `rate:endpoint:{tenant}\|{route}` | All four must allow |
 
@@ -73,8 +73,8 @@ Default compose: `ALGORITHM=sliding`, `ENABLE_HIERARCHICAL=true` (`docker-compos
 Every request consumes quota. There is no caller-controlled bypass: the former `?idempotent_replay=true` shortcut was removed (audit C-05); sidecar idempotent replays are served from `claim.lua` before the limiter is called.
 
 1. `identity.ResolveUserID` — `X-User-ID` header or query (`ALLOW_QUERY_USER_ID`)
-2. `checkRedisCircuit` → `cb:redis` `allow.lua`
-3. `limiterInstance.Allow(ctx, userID)` → token or sliding Lua
+2. `checkRedisCircuit` → `cb:redis` in-process `LocalStore`
+3. `limiterInstance.Allow(ctx, userID)` (or `AllowWithLimits` with `default|<user>` override) → token or sliding Lua
 4. `recordRedisCircuit` on error
 5. Response: 200 + JSON, 429 + `Retry-After`, or 503
 6. `recordAudit` — `allowed` / `denied` / `error`
@@ -94,19 +94,20 @@ Every request consumes quota. There is no caller-controlled bypass: the former `
 
 | State | Key / structure | Writer | Reader |
 |-------|-----------------|--------|--------|
-| Flat token bucket | `rate:{userID}` hash | `token_bucket.lua` | `/check` |
+| Flat token bucket | `rate:flat:{userID}` hash | `token_bucket.lua` | `/check` |
 | Sliding window | `sw:{userID}` ZSET | `sliding_window.lua` | `/check` |
 | Hierarchical buckets | 4× `rate:*` hashes | `hierarchical.lua` | `/check_hierarchical` |
 | Runtime overrides | override Redis keys + `config:generation` | Admin API `:8082` | `effectiveHierarchicalLimits`, `effectiveFlatLimits` (user only) |
 | Override local cache (hits and misses) | `sync.Map` in limiter process | lookups; flushed by `RefreshGeneration` (1 s background poll) | hierarchical path; flat `/check` user lookup |
-| Redis circuit | `cb:redis` hash | `record.lua` / `allow.lua` | `checkRedisCircuit` |
-| Audit events | `audit:event:{id}` + secondary indexes | `audit.append.lua` | Admin `/admin/audit` |
+| Redis circuit | `cb:redis` in-process `LocalStore` | `local_store.go` | `checkRedisCircuit` |
+| Audit events | `audit:{audit}:event:{id}` + secondary indexes | `audit/lua/append.lua` | Admin `/admin/audit` |
 
 ## Implementation Evidence
 
 | File / Symbol | Responsibility |
 |---------------|----------------|
 | `cmd/limiter/main.go` | Startup, mux, `/check`, `/check_hierarchical`, graceful shutdown |
+| `cmd/limiter/check_handlers.go` | `checkHandler`, `hierarchicalCheckHandler`, `endpointRouteKey`, `hierarchicalKeys` |
 | `cmd/limiter/config.go` — `LoadConfig` | `PORT`, `ALGORITHM`, hierarchical capacities, `ADMIN_PORT` |
 | `cmd/limiter/circuit.go` — `checkRedisCircuit`, `recordRedisCircuit` | Redis CB guard + outcome recording |
 | `cmd/limiter/audit_record.go` — `recordAudit` | Telemetry request ID injection, async fire |
@@ -114,15 +115,15 @@ Every request consumes quota. There is no caller-controlled bypass: the former `
 | `internal/limiter/redis_atomic_token_bucket.go` — `Allow` | `lua/token_bucket.lua` |
 | `internal/limiter/redis_sliding_window.go` — `Allow` | `lua/sliding_window.lua` |
 | `internal/limiter/hierarchical.go` — `AllowWithParams` | `lua/hierarchical.lua` |
-| `internal/circuitbreaker/store.go` — `Allow`, `Record` | `lua/allow.lua`, `lua/record.lua` |
+| `internal/circuitbreaker/local_store.go` — `Allow`, `Record` | In-process `LocalStore` for `cb:redis` |
 | `internal/circuitbreaker/types.go` — `TargetRedis` | Constant `"redis"` |
 | `internal/audit/store.go` — `Record`, `Shutdown` | Async queue, `lua/append.lua` |
 | `internal/override/override.go` | Generation-validated cache |
-| `internal/limiter/lua/*.lua` | Atomic quota + CB + audit scripts |
+| `internal/limiter/lua/*.lua` | Atomic quota scripts |
 
 ## Correctness Invariants
 
-1. **Startup fail-fast**: Redis `Ping` failure → process exit (`main.go` lines 53–55) — unhealthy limiter does not start.
+1. **Startup fail-fast**: Redis `Ping` failure → process exit (`cmd/limiter/main.go` `Ping` check) — unhealthy limiter does not start.
 2. **Lua atomicity**: Token refill + deduct in one `EVAL` — multi-sidecar race safe.
 3. **Hierarchical all-or-nothing**: Four keys in one script; partial deduction impossible (`hierarchical.go` comment).
 4. **Circuit before quota**: Open `cb:redis` → 503, Redis quota Lua **does not** run.
@@ -184,9 +185,9 @@ Shutdown: admin server + main server 5s drain; audit `Shutdown` if async enabled
 | Claim | Type | Source |
 |------|--------|-------|
 | Redis down → 503 on `/check` | TEST-PROVEN | `cmd/limiter/redis_failure_test.go` |
-| Hierarchical four-key evaluation | SOURCE-PROVEN | `main.go` lines 287–303 |
+| Hierarchical four-key evaluation | SOURCE-PROVEN | `cmd/limiter/check_handlers.go` `hierarchicalCheckHandler` |
 | `/check` applies only the default-tenant user override | TEST-PROVEN | `override_scope_test.go` |
-| Token bucket Lua key `rate:{userID}` | SOURCE-PROVEN | `redis_atomic_token_bucket.go:39` |
+| Token bucket Lua key `rate:flat:{userID}` | SOURCE-PROVEN | `redis_atomic_token_bucket.go` `flatBucketKey` |
 | Sliding window key `sw:{userID}` | SOURCE-PROVEN | `redis_sliding_window.go:38` |
 | Circuit target `redis` | SOURCE-PROVEN | `circuitbreaker/types.go` |
 | Admin on separate port | SOURCE-PROVEN | `main.go` comment + `startAdminServer` |

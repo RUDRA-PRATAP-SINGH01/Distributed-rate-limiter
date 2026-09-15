@@ -59,8 +59,8 @@ In sidecar hierarchical mode, the denial cache key is also scoped to `tenant + u
 1. **Read phase:** On each level, `HMGET tokens, last_refill` → refill from elapsed time.
 2. **Check phase:** If any level has `floor(tokens) < requested` → `allowed=0`.
 3. **Write phase:**
-   - Allowed → deduct `requested` from all levels + `EXPIRE 3600`.
-   - Denied → persist refill state (no deduct).
+   - Allowed → deduct `requested` from all levels + `EXPIRE` per level (`ceil(capacity / refill_rate)`, clamped to `[1, 86400]`).
+   - Denied → persist refill state (no deduct) + `EXPIRE`.
 4. **Return:** `{allowed, remaining}` — `remaining` = tightest level's floor minus request.
 
 ```go
@@ -129,6 +129,6 @@ High 429 rate is **by design** — benchmark endpoint capacity configured so the
 |------|------|
 | `internal/limiter/hierarchical.go` | Go wrapper |
 | `internal/limiter/lua/hierarchical.lua` | Atomic 4-level logic |
-| `cmd/limiter/main.go` | `/check_hierarchical` handler |
+| `cmd/limiter/check_handlers.go` | `/check_hierarchical` handler, `endpointRouteKey`, `hierarchicalKeys` |
 | `cmd/limiter/admin_api.go` | `effectiveHierarchicalLimits` |
 | `docs/algorithms/hierarchical-rate-limiting.md` | Algorithm deep dive |
