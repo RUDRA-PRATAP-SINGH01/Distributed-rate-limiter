@@ -47,11 +47,11 @@ Redis executes each script atomically — no interleaving of other commands duri
 
 | Script | Keys touched | Atomic unit |
 |--------|--------------|-------------|
-| `token_bucket.lua` | 1 × `rate:{id}` | Refill + check + deduct |
+| `token_bucket.lua` | 1 × `rate:flat:{id}` | Refill + check + deduct |
 | `sliding_window.lua` | 1 × `sw:{id}` | Prune + count + conditional add |
 | `hierarchical.lua` | 4 × `rate:*` | Refill/check all → deduct all or none |
 
-**Other atomic scripts:** `claim.lua`, `complete.lua`, `allow.lua` (circuit breaker), `append.lua` (audit).
+**Other atomic scripts:** `claim.lua`, `complete.lua`, `fail.lua`, `release.lua`, `allow.lua` (circuit breaker), `record.lua`, `append.lua` (audit).
 
 Go pattern:
 

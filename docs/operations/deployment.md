@@ -1,4 +1,4 @@
-﻿# Deployment
+# Deployment
 
 ## Problem Statement
 
@@ -104,11 +104,11 @@ curl -H "X-API-Key: dev-key-change-in-prod" http://localhost:8082/admin/limits/u
 
 ## Tradeoffs
 
-Dev keys in compose are convenient, but I must override them in prod. Jaeger, Prometheus, and Grafana all start in default compose; set `OTEL_ENABLED=true` on limiter and sidecar to export traces. On Windows Docker Desktop, networking adds latency compared to a Linux host. The `standalone` vs `ha` profile split confuses people sometimes. Using `--build` on every `up` is slow; I only use it when code changes.
+Dev keys in compose are convenient, but I must override them in prod. Jaeger, Prometheus, and Grafana all start in default compose; set `OTEL_ENABLED=true` on limiter and sidecar to export traces. On Windows Docker Desktop, networking adds latency compared to a Linux host. The standalone vs HA overlay (`-f docker-compose.ha.yml`) split requires explicit `-f` flags. Using `--build` on every `up` is slow; I only use it when code changes.
 
 ## Failure modes
 
-Port conflict is the classic one: local processes on 8080 or 9090 cause compose healthchecks to fail. Redis auth mismatch happens when `REDIS_PASSWORD` does not match across limiter, sidecar, and redis. Starting Sentinel without the HA profile leaves the limiter pointing at the standalone redis hostname. The admin API on `:8082` binds to `0.0.0.0` in dev; I firewall it in prod. Stale images bite me when I forget `--build` after a Lua script change.
+Port conflict is the classic one: local processes on 8080 or 9090 cause compose healthchecks to fail. Redis auth mismatch happens when `REDIS_PASSWORD` does not match across limiter, sidecar, and redis. Starting Sentinel without the HA overlay leaves the limiter pointing at the standalone redis hostname. The admin API on `:8082` binds to `0.0.0.0` in dev; I firewall it in prod. Stale images bite me when I forget `--build` after a Lua script change.
 
 ## Operational concerns
 
@@ -132,4 +132,4 @@ I named `dev-key-change-in-prod` on purpose to look scary. One engineer still co
 
 Keeping the HA overlay in a separate file from main compose was the right call. Standalone dev stays fast, and HA drills stay explicit.
 
-Next up: a `deploy/` folder with a production compose override template and no default secrets.
+For a free-tier AWS ECS demo deployment, see [deploy/terraform/README.md](../../deploy/terraform/README.md) (note: demo posture only — inject secrets via SSM/Secrets Manager and restrict `allowed_cidr` before real production use).

@@ -43,7 +43,7 @@ Fail-closed quota and process-local **deny-only** cache are deliberate product d
 Client → Sidecar → Limiter → EVAL lua → {allowed, remaining}
 ```
 
-- Token bucket: `rate:{id}` + `token_bucket.lua`
+- Token bucket: `rate:flat:{id}` + `token_bucket.lua`
 - Sliding window: `sw:{id}` + `sliding_window.lua`
 - Hierarchical: four `rate:*` keys + `hierarchical.lua`
 
@@ -51,7 +51,7 @@ Sidecar `serveNormal` (`cmd/sidecar/main.go`):
 
 - Cache hit + `!entry.Allowed` → serve **429** without limiter call.
 - Cache hit + `entry.Allowed` → **ignored**; re-check limiter (`TestSidecar_AllowanceCache`).
-- After limiter response → store entry (allow or deny); only denials benefit on replay.
+- After limiter response → `storeDenial` caches denials (`Allowed=false`) only; allows are never inserted (`TestSidecar_AllowanceNotStored`).
 
 **Concurrency tests:**
 
@@ -85,7 +85,7 @@ Cache key: `userID` (flat) or `tenant|user|path` (hierarchical) — pipe separat
 
 Properties:
 
-1. TTL-bound (`CACHE_TTL` env); sweeper removes expired entries (`StartCacheSweeper`).
+1. TTL-bound (`CACHE_TTL_MS` env); 500ms sweeper removes expired entries (`StartCacheSweeper`).
 2. Denial cache reduces Redis load; it **cannot** increase admissions.
 3. Hammer benchmark: **618,175** requests, **618,074** cached 429s, p99 **7.11 ms** (BENCHMARK-PROVEN).
 
@@ -105,9 +105,11 @@ Go maps `{0}` → `ErrStaleFence`. Stale workers cannot overwrite a reclaimed lo
 Limiter shutdown sequence (`cmd/limiter/main.go`):
 
 1. `srv.Shutdown` — stop accepting checks.
-2. `auditStore.Shutdown(ctx)` — drain async queue.
-3. `if auditStore.RedisCloseSafe()` → `redisclient.Close(rdb)`.
-4. Else: log warning, **skip** Redis close.
+2. `stopOverrideRefresh()` — stop `config:generation` background poller.
+3. `auditStore.Shutdown(ctx)` — drain async queue.
+4. `otelShutdown(ctx)` — flush spans.
+5. `if auditStore.RedisCloseSafe()` → `redisclient.Close(rdb)`.
+6. Else: log warning, **skip** Redis close.
 
 `audit.Shutdown` (`internal/audit/shutdown.go`):
 
