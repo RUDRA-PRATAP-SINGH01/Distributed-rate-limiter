@@ -59,7 +59,7 @@ fmt.Sprintf("rate:user:%s|%s", tenantID, userID),
 fmt.Sprintf("rate:endpoint:%s|%s", tenantID, endpoint),
 ```
 
-The same user ID in two tenants gets two buckets. `|` separates tenant from user/endpoint because `identity.ValidateID` allows `:` in tenant IDs (so `a:b`+`c` vs `a`+`b:c` would collide with `:`) but never `|`; the first `|` always ends the tenant ID. User IDs may contain `|` (`identity.ValidateUserID`, for IdP subjects like `auth0|...`); that stays unambiguous because the tenant comes first. User IDs may contain `|` (`identity.ValidateUserID`, for IdP subjects like `auth0|...`); that stays unambiguous because the tenant comes first.
+The same user ID in two tenants gets two buckets. `|` separates tenant from user/endpoint because `identity.ValidateID` allows `:` in tenant IDs (so `a:b`+`c` vs `a`+`b:c` would collide with `:`) but never `|`; the first `|` always ends the tenant ID. User IDs may contain `|` (`identity.ValidateUserID`, for IdP subjects like `auth0|...`); that stays unambiguous because the tenant comes first.
 
 **Script contract** (`internal/limiter/lua/hierarchical.lua`):
 
@@ -105,7 +105,7 @@ Return `{allowed, remaining}`.
 1. **Wrong key count:** `AllowWithParams` returns error if arity ≠ 4.
 2. **Global exhaustion:** User bucket may have tokens but request still denied — correct behavior.
 3. **Override staleness:** Another replica's write applies within one 1 s refresh interval; if `GET config:generation` fails, local cache may persist until `OVERRIDE_CACHE_TTL_MS` (default 5000 ms).
-4. **Idle key TTL:** `EXPIRE 3600` per level; expired keys re-init to full capacity on next hit.
+4. **Idle key TTL:** Dynamic `EXPIRE` per level (`ceil(capacity / refill_rate)` clamped to `[1, 86400]` seconds); expired keys re-init to full capacity on next hit.
 5. **Redis error:** **503** `"Hierarchical rate limiter unavailable"` — distinct from quota **429**.
 
 ## Operational concerns
