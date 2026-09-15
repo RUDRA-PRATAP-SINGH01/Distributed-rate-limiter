@@ -178,8 +178,6 @@ Authoritative source of truth for quota decisions. Sidecars call it over HTTP an
 | `limiter.go` | `RateLimiter` interface that algorithms implement |
 | `admin_api.go` | Runtime override CRUD on port 8082 |
 | `ratelimit_http.go` | `Retry-After`, `X-RateLimit-*` header logic |
-| `sliding_window.go` | In-memory sliding window (reference impl) |
-| `token_bucket.go` | In-memory token bucket (reference impl) |
 
 **HTTP endpoints:**
 
@@ -294,7 +292,7 @@ sequenceDiagram
 
 ## Rate Limiting Algorithms
 
-Five algorithms. Two in-memory reference implementations, three production Redis-backed.
+Three algorithms, all Redis-backed.
 
 ### Algorithm Selection
 
@@ -312,30 +310,7 @@ flowchart TD
     RESULT -->|no| DENY["429 + Retry-After"]
 ```
 
-### 1. In-Memory Token Bucket (Reference)
-
-Location: `cmd/limiter/token_bucket.go`
-
-Used only for unit tests. Each user gets a bucket with a capacity and refill rate. Tokens refill continuously based on elapsed time.
-
-```
-Bucket (capacity=10, refill=1/sec)
-
-Time 0:  [██████████] 10 tokens
-Time 1:  [██████████] 10 tokens (refilled 1, capped at 10)
-Request: [█████████ ] 9 tokens  → ALLOWED
-Request: [█████████ ] 9 tokens  → ALLOWED (9 more times)
-Request: [          ] 0 tokens  → DENIED
-Time 2:  [█         ] 1 token   (refilled)
-```
-
-### 2. In-Memory Sliding Window (Reference)
-
-Location: `cmd/limiter/sliding_window.go`
-
-Stores timestamps of recent requests per user. Counts how many fall within the current window.
-
-### 3. Redis Sliding Window (Production Default)
+### 1. Redis Sliding Window (Production Default)
 
 Location: `internal/limiter/redis_sliding_window.go` + `lua/sliding_window.lua`
 
@@ -356,11 +331,11 @@ Use for hard caps: "max 10 requests per 60 seconds." No smoothing, no burst beyo
 
 Docker default: `CAPACITY=10`, `WINDOW_SEC=60`.
 
-### 4. Redis Atomic Token Bucket (Production)
+### 2. Redis Atomic Token Bucket (Production)
 
 Location: `internal/limiter/redis_atomic_token_bucket.go` + `lua/token_bucket.lua`
 
-Same token bucket logic as the in-memory version, but the entire read-refill-check-write cycle runs inside a Lua script.
+The entire read-refill-check-write cycle runs inside a Lua script.
 
 ```mermaid
 flowchart TD
@@ -374,7 +349,7 @@ flowchart TD
 
 Use for smooth refill: "10 tokens, refill 1 per second." Allows bursts up to capacity, then steady rate.
 
-### 5. Atomic Token Bucket (Production Architecture)
+### 3. Atomic Token Bucket (Production Architecture)
 
 Production uses `RedisAtomicTokenBucket` (`internal/limiter/redis_atomic_token_bucket.go` with embedded `lua/token_bucket.lua`). 
 
@@ -1499,7 +1474,6 @@ Every design decision in this project has a cost. Here is an honest accounting.
 ├── tests/qa/                Shared black-box HTTP client
 ├── tests/smoke/             Live-stack smoke (`go test -tags=smoke`)
 ├── tests/sanity/            Live-stack sanity (`go test -tags=sanity`)
-├── tests/legacy/            Race condition demo
 │
 ├── docker-compose.yml       Default stack
 ├── docker-compose.ha.yml    Sentinel HA overlay (--profile ha)

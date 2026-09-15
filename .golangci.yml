@@ -86,11 +86,6 @@ linters:
       - path: internal/logging/logger_test\.go
         linters:
           - staticcheck
-      - path: tests/legacy/
-        linters:
-          - errcheck
-          - gosec
-          - noctx
 
 formatters:
   enable:

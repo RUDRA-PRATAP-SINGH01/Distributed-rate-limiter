@@ -43,8 +43,6 @@ func newTestFixture(t *testing.T, overrideCfg func(*Config)) (*testFixture, func
 
 	cfg := Config{
 		Port:               0,
-		RedisAddr:          mr.Addr(),
-		RedisPassword:      "",
 		Algorithm:          "token",
 		Capacity:           10,
 		RefillRate:         1.0,

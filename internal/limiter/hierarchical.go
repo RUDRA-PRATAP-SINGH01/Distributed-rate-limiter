@@ -72,12 +72,9 @@ func (hl *HierarchicalLimiter) AllowWithParams(
 		return false, 0, fmt.Errorf("expected 4 keys, capacities, and refill rates")
 	}
 
-	now := time.Now().UnixMilli()
-
 	args := []interface{}{
 		capacities[0], capacities[1], capacities[2], capacities[3],
 		refillRates[0], refillRates[1], refillRates[2], refillRates[3],
-		now,
 		1,
 	}
 

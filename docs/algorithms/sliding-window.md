@@ -46,14 +46,13 @@ Unique member IDs (`fmt.Sprintf("%d:%s", now, uuid.NewString())`) plus Lua atomi
 
 ```
 KEYS[1]  = sw:{id}
-ARGV[1]  = client now (ms) — not used as `now`
-ARGV[2]  = client windowStart (ms) — not used as windowStart
-ARGV[3]  = limit
-ARGV[4]  = expireSec (≥ 1)
-ARGV[5]  = unique member id
+ARGV[1]  = window duration (ms)
+ARGV[2]  = limit
+ARGV[3]  = expireSec (≥ 1)
+ARGV[4]  = unique member id
 ```
 
-Lua takes `now` from `redis.call('TIME')` on the primary so replica clocks cannot over/under-grant the window. ARGV[1] and ARGV[2] stay a same-Go-clock pair so their difference is the configured window duration without adding a sixth ARGV slot (rolling-deploy compatible). `windowStart = redis_now - (ARGV[1] - ARGV[2])`.
+Lua takes `now` from `redis.call('TIME')` on the primary so replica clocks cannot over/under-grant the window. The caller sends no clock, only the window length: `windowStart = redis_now - ARGV[1]`. Scripts are embedded per binary and run by content hash (`EVALSHA`, falling back to `EVAL`), so binaries from different releases never run each other's script and the ARGV layout can change freely.
 
 **Algorithm steps:**
 
@@ -67,9 +66,8 @@ Lua takes `now` from `redis.call('TIME')` on the primary so replica clocks canno
 
 ```go
 key := fmt.Sprintf("sw:%s", userID)
-windowStart := now - rw.window.Milliseconds()
 member := fmt.Sprintf("%d:%s", now, uuid.NewString())
-rw.script.Run(ctx, rdb, []string{key}, now, windowStart, limit, expireSec, member)
+rw.script.Run(ctx, rdb, []string{key}, rw.window.Milliseconds(), limit, expireSec, member)
 ```
 
 ## Retry-After semantics

@@ -67,8 +67,7 @@ The same user ID in two tenants gets two buckets. `|` separates tenant from user
 KEYS[1..4]   = global, tenant, user, endpoint
 ARGV[1..4]   = capacities
 ARGV[5..8]   = refill_rates
-ARGV[9]      = client now (ms) — unused; Lua uses redis.call('TIME')
-ARGV[10]     = requested (1)
+ARGV[9]      = requested (1)
 ```
 
 **Phase 1 — refill and check (lines 15–53):**

@@ -17,7 +17,6 @@ const (
 	ResultReplay
 	ResultInProgress
 	ResultHashMismatch
-	ResultError
 )
 
 // ClaimResponse is returned by Store.Claim.

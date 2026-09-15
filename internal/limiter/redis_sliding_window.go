@@ -61,7 +61,6 @@ func (rw *RedisSlidingWindow) AllowWithRetryAfter(ctx context.Context, userID st
 func (rw *RedisSlidingWindow) AllowWithLimits(ctx context.Context, userID string, limit int, _ float64) (bool, int, time.Duration, error) {
 	key := fmt.Sprintf("sw:%s", userID)
 	now := time.Now().UnixMilli()
-	windowStart := now - rw.window.Milliseconds()
 	member := fmt.Sprintf("%d:%s", now, uuid.NewString()) // unique member avoids ZADD collisions
 
 	// EXPIRE must be at least 1s — Redis rejects sub-second TTL on older configs.
@@ -71,11 +70,9 @@ func (rw *RedisSlidingWindow) AllowWithLimits(ctx context.Context, userID string
 	}
 
 	start := time.Now()
-	// ARGV[1]/[2] stay a same-clock (now, windowStart) pair so Lua can take
-	// their difference as the window duration. Lua's `now` comes from TIME.
+	// Lua takes `now` from redis TIME; only the window length is sent.
 	result, err := rw.script.Run(ctx, rw.rdb, []string{key},
-		now,
-		windowStart,
+		rw.window.Milliseconds(),
 		limit,
 		expireSec,
 		member,
@@ -105,8 +102,7 @@ func (rw *RedisSlidingWindow) AllowWithLimits(ctx context.Context, userID string
 	allowed := luautil.LuaInt(values[0]) == 1
 	remaining := int(luautil.LuaInt(values[1]))
 
-	// Tolerate a two-element reply so a rolling deploy against a Redis still
-	// serving the previous script degrades to "no hint" instead of failing.
+	// A two-element reply degrades to "no hint" instead of failing.
 	var retryAfter time.Duration
 	if len(values) >= 3 {
 		if ms := luautil.LuaInt(values[2]); ms > 0 {

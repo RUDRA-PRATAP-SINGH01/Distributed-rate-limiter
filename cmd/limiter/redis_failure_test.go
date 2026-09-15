@@ -42,7 +42,7 @@ func TestRedisFailure_Handling(t *testing.T) {
 	}
 	bodyStr := string(bodyBytes)
 
-	if strings.Contains(bodyStr, fixture.cfg.RedisAddr) {
+	if strings.Contains(bodyStr, fixture.mr.Addr()) {
 		t.Errorf("Redis address leaked in error body: %s", bodyStr)
 	}
 	if strings.Contains(bodyStr, "redis") && !strings.Contains(bodyStr, "Rate limiter unavailable") {

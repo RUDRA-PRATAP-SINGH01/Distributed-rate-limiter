@@ -4,8 +4,7 @@
 -- ARGV[1] = request_hash
 -- ARGV[2] = now_ms
 -- ARGV[3] = lock_ttl_ms
--- ARGV[4] = completed_ttl_ms (unused on claim, reserved)
--- ARGV[5] = fence_token (new owner token; stale holders cannot complete)
+-- ARGV[4] = fence_token (new owner token; stale holders cannot complete)
 --
 -- Returns:
 --   {1, fence_token}            -> claimed (new or reclaimed)
@@ -19,7 +18,7 @@ local body_key = KEYS[2]
 local req_hash = ARGV[1]
 local now_ms = tonumber(ARGV[2])
 local lock_ttl_ms = tonumber(ARGV[3])
-local fence_token = ARGV[5]
+local fence_token = ARGV[4]
 
 local status = redis.call('HGET', meta_key, 'status')
 

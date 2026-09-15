@@ -6,27 +6,15 @@ import (
 	"testing"
 )
 
-func TestBucketTTLSeconds(t *testing.T) {
-	cases := []struct {
-		cap  int
-		rate float64
-		want int
-	}{
-		{10, 1.0, 10},
-		{10, 0.5, 20},
-		{1, 1.0, 1},
-		{100, 10.0, 10},
-		{10, 0.0001, maxBucketTTLSec}, // ceil(100000) clamped
-		{0, 1.0, minBucketTTLSec},
-		{10, 0, minBucketTTLSec},
-		{10, -1, minBucketTTLSec},
+// bucketTTLSeconds is the test oracle for the idle TTL the Lua scripts set on a
+// token-bucket key: ceil(capacity / refillRate), clamped to [1, 86400] (L-02).
+// It mirrors bucket_ttl_sec() in token_bucket.lua / hierarchical.lua; production
+// Go code never computes it.
+func bucketTTLSeconds(capacity int, refillRate float64) int {
+	if capacity <= 0 || refillRate <= 0 {
+		return 1
 	}
-	for _, tc := range cases {
-		got := bucketTTLSeconds(tc.cap, tc.rate)
-		if got != tc.want {
-			t.Fatalf("bucketTTLSeconds(%d, %v)=%d want %d", tc.cap, tc.rate, got, tc.want)
-		}
-	}
+	return min(max(int(math.Ceil(float64(capacity)/refillRate)), 1), 86400)
 }
 
 func TestTokenBucket_TTLMatchesRefillHorizon(t *testing.T) {

@@ -55,13 +55,11 @@ func (tb *RedisAtomicTokenBucket) Allow(ctx context.Context, userID string) (boo
 // ("no hint").
 func (tb *RedisAtomicTokenBucket) AllowWithLimits(ctx context.Context, userID string, capacity int, refillRate float64) (bool, int, time.Duration, error) {
 	key := flatBucketKey(userID)
-	now := time.Now().UnixMilli()
 
 	start := time.Now()
 	result, err := tb.script.Run(ctx, tb.rdb, []string{key},
 		capacity,
 		refillRate,
-		now,
 		1, // one request consumes one token
 	).Result()
 	metrics.RecordRedisDuration(time.Since(start).Seconds())

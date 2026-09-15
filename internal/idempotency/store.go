@@ -80,7 +80,6 @@ func (s *RedisStore) Claim(ctx context.Context, scope, key, requestHash string) 
 		requestHash,
 		NowMillis(),
 		s.cfg.LockTTL,
-		s.cfg.CompletedTTL,
 		fenceToken,
 	).Result()
 	metrics.RecordIdempotencyRedisDuration(time.Since(start).Seconds())

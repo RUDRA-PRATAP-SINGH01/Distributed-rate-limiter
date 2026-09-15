@@ -32,11 +32,11 @@ Two binaries share Redis: `cmd/limiter` (HTTP `/check` and `/check_hierarchical`
 |----|-------------|--------------------------------------|
 | L-03 + H-04 | Redis-dependency circuit breaker is in-process `LocalStore`, not Redis-backed | `internal/circuitbreaker/local_store.go`, `cmd/limiter/main.go` wires `NewLocalStore` for `TargetRedis` |
 | L-01 + M-03 | CI-gated chaos contracts; clients send headers, not `?user_id=` | `chaos/` (`//go:build chaos`), `docker-compose.chaos.yml`, CI `chaos` job |
-| L-02 | Bucket TTL = `ceil(capacity/refill_rate)` clamped `[1, 86400]` | `internal/limiter/lua/token_bucket.lua`, `hierarchical.lua`, `internal/limiter/ttl.go` |
+| L-02 | Bucket TTL = `ceil(capacity/refill_rate)` clamped `[1, 86400]` | `internal/limiter/lua/token_bucket.lua`, `hierarchical.lua`; `bucketTTLSeconds` in `internal/limiter/ttl_test.go` is the test oracle |
 | M-04 | Sliding window returns measured `retry_after_ms`; HTTP `Retry-After` uses it | `sliding_window.lua`, `RetryAfterLimiter` in `cmd/limiter/limiter.go` |
 | M-07 | `golangci-lint`, `govulncheck`, real-Redis matrix for limiter/CB/idempotency/audit/routing | `.golangci.yml`, `.github/workflows/ci.yml`, `internal/redistest/` |
 | M-08 | Routing `Selector` uses `math/rand/v2.Float64`; concurrency test is the regression guard | `internal/routing/selector.go`, `selector_concurrency_test.go` |
-| M-01 | Rate limiters use Redis server time (`redis.call('TIME')`); unused timestamp ARGVs kept for rolling deploys. Sliding window derives duration from ARGV[1]-ARGV[2], not a sixth ARGV | `token_bucket.lua`, `hierarchical.lua`, `sliding_window.lua` |
+| M-01 | Rate limiters use Redis server time (`redis.call('TIME')`); no script takes a client timestamp (the unused ones were removed, finding 15); sliding window gets its window length as ARGV[1] | `token_bucket.lua`, `hierarchical.lua`, `sliding_window.lua` |
 | M-02 | Runtime limit overrides thread `context.Context` from HTTP handlers to Redis | `internal/override/override.go`, `cmd/limiter/admin_api.go` |
 | M-05 | Constant-time API key verification with SHA-256 pre-hashing to prevent timing and length oracles | `internal/auth/middleware.go`, `cmd/limiter/admin_*.go` |
 | M-06 | Audit index ZSETs auto-expire matching retention TTL; empty indexes DEL'd in Lua; user index capped at 1000; event hashes use ttl+60s so trim can still HGET; cap loop always ZREMs ghost members | `internal/audit/lua/append.lua`, `internal/audit/store_test.go` |

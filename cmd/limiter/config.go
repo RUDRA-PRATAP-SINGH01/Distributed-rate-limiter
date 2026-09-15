@@ -13,13 +13,11 @@ import (
 // Config holds all runtime tuning knobs. Everything is env-driven so the same binary
 // runs locally, in Docker, and on Railway without recompilation.
 type Config struct {
-	Port          int
-	RedisAddr     string
-	RedisPassword string
-	Algorithm     string
-	Capacity      int
-	RefillRate    float64
-	WindowSec     int
+	Port       int
+	Algorithm  string
+	Capacity   int
+	RefillRate float64
+	WindowSec  int
 
 	EnableHierarchical bool
 	EnableAdminAPI     bool
@@ -71,8 +69,6 @@ func LoadConfig() Config {
 
 	cfg := Config{
 		Port:               mustParseIntEnv("PORT", "8080", strict),
-		RedisAddr:          getEnv("REDIS_ADDR", "localhost:6379"),
-		RedisPassword:      getEnv("REDIS_PASSWORD", ""),
 		Algorithm:          getEnv("ALGORITHM", "token"),
 		Capacity:           mustParseIntEnv("CAPACITY", "10", strict),
 		RefillRate:         mustParseFloatEnv("REFILL_RATE", "1.0", strict),

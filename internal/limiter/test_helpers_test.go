@@ -132,6 +132,18 @@ func keyExists(t *testing.T, rdb redis.UniversalClient, key string) bool {
 	return n > 0
 }
 
+// redisNowMs returns the Redis server clock in milliseconds. Lua stamps and
+// refills buckets from redis TIME, so tests that seed last_refill must use the
+// same clock: the host clock can differ from a Docker Redis by a millisecond or more.
+func redisNowMs(t *testing.T, rdb redis.UniversalClient) int64 {
+	t.Helper()
+	now, err := rdb.Time(context.Background()).Result()
+	if err != nil {
+		t.Fatalf("TIME: %v", err)
+	}
+	return now.UnixMilli()
+}
+
 // readTTL returns the TTL in seconds of a Redis key (-1 = no TTL, -2 = missing).
 func readTTL(t *testing.T, rdb redis.UniversalClient, key string) int64 {
 	t.Helper()

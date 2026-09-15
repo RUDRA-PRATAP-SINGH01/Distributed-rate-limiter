@@ -1,14 +1,10 @@
 -- KEYS[1] = user key (e.g., "sw:user123")
--- ARGV[1] = client timestamp (milliseconds) — not used as `now`
--- ARGV[2] = client window start (milliseconds) — not used as windowStart
--- ARGV[3] = limit (max requests per window)
--- ARGV[4] = key TTL in seconds (at least 1; derived from window duration)
--- ARGV[5] = unique member id
+-- ARGV[1] = window duration (milliseconds)
+-- ARGV[2] = limit (max requests per window)
+-- ARGV[3] = key TTL in seconds (at least 1; derived from window duration)
+-- ARGV[4] = unique member id
 --
--- Time source: redis.call('TIME') on the primary (M-01). ARGV[1] and ARGV[2]
--- were computed from one Go clock in a single call, so their difference is the
--- configured window duration (clock-skew free). Old binaries keep working
--- without an extra ARGV slot.
+-- Time source: redis.call('TIME') on the primary (M-01); the caller sends no clock.
 -- Returns {allowed, remaining, retry_after_ms}. This is a sliding log, not a
 -- fixed window: there is no shared reset instant, so on denial the wait is the
 -- time until the OLDEST in-window entry ages out, never the full window.
@@ -16,11 +12,11 @@
 local key = KEYS[1]
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-local windowMs = tonumber(ARGV[1]) - tonumber(ARGV[2])
+local windowMs = tonumber(ARGV[1])
 local windowStart = now - windowMs
-local limit = tonumber(ARGV[3])
-local windowSec = tonumber(ARGV[4])
-local member = ARGV[5]
+local limit = tonumber(ARGV[2])
+local windowSec = tonumber(ARGV[3])
+local member = ARGV[4]
 
 redis.call('ZREMRANGEBYSCORE', key, 0, windowStart)
 local count = redis.call('ZCARD', key)

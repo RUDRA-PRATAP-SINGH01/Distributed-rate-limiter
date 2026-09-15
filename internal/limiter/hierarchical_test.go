@@ -110,7 +110,7 @@ func TestHierarchical_AllOrNothing_NoPartialDeductions(t *testing.T) {
 			// respective starting capacities in Redis (since capacity 0 key will start with 0).
 			// Let's manually write the initial state to Redis to inspect changes accurately.
 			for i := 0; i < 4; i++ {
-				rdb.HMSet(context.Background(), keys[i], "tokens", caps[i], "last_refill", time.Now().UnixMilli())
+				rdb.HMSet(context.Background(), keys[i], "tokens", caps[i], "last_refill", redisNowMs(t, rdb))
 			}
 
 			// Attempt Allow: should be rejected because failIdx has 0 capacity.
@@ -147,7 +147,7 @@ func TestHierarchical_FractionalRefill_SubSecond(t *testing.T) {
 
 	// Initialize all levels to 0 tokens and the exact same last_refill timestamp
 	// to prevent any timing skew from sequential exhaustion.
-	now := time.Now().UnixMilli()
+	now := redisNowMs(t, rdb)
 	for i := 0; i < 4; i++ {
 		rdb.HMSet(context.Background(), keys[i], "tokens", 0, "last_refill", now)
 	}

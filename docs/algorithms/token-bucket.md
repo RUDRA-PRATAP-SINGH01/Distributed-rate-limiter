@@ -18,7 +18,7 @@ Refill math also needs sub-second precision for fairness: fractional tokens accu
 |------|----------------|
 | One atomic round-trip | Single `EVAL` via `redis.NewScript` |
 | Key isolation | `rate:flat:{userID}` per identity (`flatBucketKey`); the `flat:` segment keeps it apart from the hierarchical `rate:global` / `rate:tenant:*` / `rate:user:*` / `rate:endpoint:*` keys |
-| Millisecond refill | `redis.call('TIME')` in Lua; ARGV[3] is ignored (rolling-deploy compat) |
+| Millisecond refill | `redis.call('TIME')` in Lua; the caller sends no clock |
 | Denied = no deduct | Script compares `floor(new_tokens) >= requested` before subtracting |
 | Memory hygiene | `EXPIRE key 3600` on every write |
 | Observable | `metrics.RecordRedisDuration` after each script |
@@ -44,8 +44,7 @@ Lua on the Redis primary is the production default.
 KEYS[1]  = rate:{id}
 ARGV[1]  = capacity
 ARGV[2]  = refill_rate (tokens/second)
-ARGV[3]  = client now (ms) — unused; Lua uses redis.call('TIME')
-ARGV[4]  = requested (always 1)
+ARGV[3]  = requested (always 1)
 ```
 
 **Algorithm steps:**
@@ -60,7 +59,7 @@ ARGV[4]  = requested (always 1)
 
 ```go
 key := flatBucketKey(userID) // "rate:flat:" + userID
-tb.script.Run(ctx, rdb, []string{key}, capacity, refillRate, now, 1)
+tb.script.Run(ctx, rdb, []string{key}, capacity, refillRate, 1)
 ```
 
 Limiter exposes this on `GET /check` when `ALGORITHM=token` (`cmd/limiter/main.go`).
@@ -78,7 +77,7 @@ Limiter exposes this on `GET /check` when `ALGORITHM=token` (`cmd/limiter/main.g
 1. **Lua/Redis error:** Go returns `(false, 0, err)`; limiter responds **503**, not 429 (`cmd/limiter/main.go`).
 2. **Unexpected RESP shape:** Parsed via `luautil.LuaInt`; malformed result → error, fail-closed.
 3. **capacity=0 misconfig:** All requests denied; constructor does not validate (`TestTokenBucket_ZeroCapacity_Finding`).
-4. **Clock skew:** Sidecars pass local `now`; multi-second skew causes refill drift across nodes.
+4. **Clock skew:** Callers send no clock; refill uses Redis `TIME`, so only a Redis primary failover to a node with a skewed clock can shift refill.
 5. **Wiring non-atomic path:** Operational risk if `RedisTokenBucket` replaces `RedisAtomicTokenBucket`.
 
 ## Operational concerns

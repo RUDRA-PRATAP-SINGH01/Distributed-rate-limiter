@@ -158,7 +158,7 @@ func TestSlidingWindow_BoundarySemantics(t *testing.T) {
 	uid := "sw-boundary"
 	key := "sw:" + uid
 
-	now := time.Now().UnixMilli()
+	now := redisNowMs(t, rdb)
 
 	// Seed score for m1 as now - 15000 (outside window, should be pruned)
 	// Seed score for m2 as now - 5000 (inside window, should be kept)
