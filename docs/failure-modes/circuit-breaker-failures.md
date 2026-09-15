@@ -1,4 +1,4 @@
-﻿# Failure Mode: Circuit Breaker Failures
+# Failure Mode: Circuit Breaker Failures
 
 **Sources:** `internal/circuitbreaker/`, `cmd/limiter/circuit.go`, `cmd/sidecar/main.go`, `internal/metrics/metrics.go`
 
@@ -9,7 +9,7 @@
 
 ## Purpose
 
-Stop hammering failed dependencies. State is **shared in Redis** (`cb:{target}`) so one pod's observations protect the fleet.
+Stop hammering failed dependencies. Sidecar targets (`central-limiter`, `gateway-{id}`) store state in **Redis** (`cb:{target}`, 86400s idle TTL) so one pod's observations protect the fleet; the limiter's `redis` target uses an in-process **`LocalStore`** so it stays trippable and readable when Redis is unreachable.
 
 States (`circuit_breaker_state` gauge): **0=closed**, **1=open**, **2=half_open**.
 

@@ -1,6 +1,6 @@
-﻿# Circuit Breaker Architecture
+# Circuit Breaker Architecture
 
-The distributed circuit breaker stores state in Redis hash `cb:{target}`. **Pre-call** `allow.lua` gates traffic; **post-call** `record.lua` updates metrics and transitions. Fleet-wide half-open probe budget **`HalfOpenMaxProbes=3`** (default).
+The circuit breaker supports two backends with identical state semantics: Redis hash `cb:{target}` (with 24h / `86400s` idle TTL, used by the sidecar for `central-limiter` and `gateway-*`) and in-process `LocalStore` (used by the limiter for `cb:redis` so Redis outages stay trippable and observable). **Pre-call** `Allow` gates traffic; **post-call** `Record` updates metrics and transitions. Fleet-wide half-open probe budget **`HalfOpenMaxProbes=3`** (default).
 
 ---
 
@@ -9,18 +9,19 @@ The distributed circuit breaker stores state in Redis hash `cb:{target}`. **Pre-
 ```mermaid
 stateDiagram-v2
   [*] --> Closed: first call / reset
-  Closed --> Open: thresholds tripped (record.lua)
-  Open --> HalfOpen: cooldown elapsed (allow.lua)
-  HalfOpen --> Closed: enough successes (record.lua)
-  HalfOpen --> Open: probe budget exhausted OR failures
+  Closed --> Open: thresholds tripped (record.lua / LocalStore)
+  Open --> HalfOpen: cooldown elapsed (allow.lua / LocalStore)
+  HalfOpen --> Closed: enough successes (record.lua / LocalStore)
+  HalfOpen --> HalfOpen: probe budget full (reject excess without reopening)
+  HalfOpen --> Open: recorded failures OR half-open cooldown expired
   Closed --> Closed: successes
 ```
 
-| State | `allow.lua` behavior |
+| State | `allow.lua` / `LocalStore` behavior |
 |-------|---------------------|
 | **closed** | Allow all (`{1, 0, -1}`) |
 | **open** | Reject until `now - opened_at >= open_cooldown_ms` (default 30 s) |
-| **half_open** | Allow up to `half_open_max_probes` concurrent probes |
+| **half_open** | Allow up to `half_open_max_probes` concurrent probes; excess requests stay `half_open` and are rejected (`{0, 2, 0}`) until probes record or `now - half_open_at >= open_cooldown_ms` |
 
 State codes: `0=closed`, `1=open`, `2=half_open`.
 
@@ -34,10 +35,15 @@ State codes: `0=closed`, `1=open`, `2=half_open`.
 
 if state == 'half_open' then
   if probes >= max_probes then
-    -- reopen — cooldown retry
-    return {0, 1, 0}
+    if now - half_open_at >= cooldown then
+      -- cooldown deadline expired without recovery -> reopen
+      return {0, 1, 0}
+    end
+    -- in-flight probe budget reached: stay half-open, reject excess (H-08)
+    return {0, 2, 0}
   end
   HINCRBY half_open_calls 1
+  EXPIRE key 86400
   return {1, 2, max_probes - probes - 1}
 end
 ```
@@ -55,7 +61,7 @@ Default config (`internal/circuitbreaker/config.go`):
 | `MinSamples` | 10 | `CB_MIN_SAMPLES` |
 | `ConsecutiveFailures` | 5 | `CB_CONSECUTIVE_FAILURES` |
 
-Probe budget exhaust → circuit **reopens** (not stuck half-open forever).
+Exhausting `HalfOpenMaxProbes` keeps the circuit `half_open` and rejects excess calls until in-flight probes record outcomes (or the half-open cooldown deadline expires without recovery, avoiding a stuck `half_open` state on hung probes — `H-08`).
 
 ---
 
@@ -72,11 +78,11 @@ Outcomes: `success`, `failure`, `timeout`, `latency_spike`.
 
 ## Targets
 
-| Target | Component | Guards |
-|--------|-----------|--------|
-| `cb:redis` | Limiter | Redis Lua before quota |
-| `cb:central-limiter` | Sidecar | HTTP to limiter |
-| `cb:{gatewayID}` | Sidecar routing | Per-gateway upstream |
+| Target | Component | Store | Guards |
+|--------|-----------|-------|--------|
+| `cb:redis` | Limiter | In-process `LocalStore` | Redis Lua before quota |
+| `cb:central-limiter` | Sidecar | Redis (`allow.lua` / `record.lua`) | HTTP to limiter |
+| `cb:{gatewayID}` | Sidecar routing | Redis (`allow.lua` / `record.lua`) | Per-gateway upstream |
 
 429 responses **do not** trip breaker (quota, not infra failure).
 
@@ -87,17 +93,17 @@ Outcomes: `success`, `failure`, `timeout`, `latency_spike`.
 ```mermaid
 sequenceDiagram
   participant S as Sidecar/Limiter
-  participant R as Redis
+  participant B as Store (Redis Lua or LocalStore)
   participant U as Upstream/Redis quota
 
-  S->>R: allow.lua (cb:target)
+  S->>B: Allow(target)
   alt rejected
-    R-->>S: {0, open|half_open, ...}
+    B-->>S: {0, open|half_open, 0}
     S-->>Client: 503 fast-fail (~23ms open state)
   else admitted
-    R-->>S: {1, state, probes_remaining}
+    B-->>S: {1, state, probes_remaining}
     S->>U: actual call
-    S->>R: record.lua (outcome)
+    S->>B: Record(outcome)
   end
 ```
 
@@ -123,8 +129,8 @@ sequenceDiagram
 
 | File | Role |
 |------|------|
-| `internal/circuitbreaker/store.go` | Allow/Record/Reset |
+| `internal/circuitbreaker/store.go` | Redis `Allow`/`Record`/`Reset` |
+| `internal/circuitbreaker/local_store.go` | In-process `LocalStore` for `TargetRedis` |
 | `internal/circuitbreaker/lua/allow.lua` | Pre-call gate |
 | `internal/circuitbreaker/lua/record.lua` | Transitions |
 | `internal/circuitbreaker/config.go` | Defaults |
-| `docs/diagrams/circuit-breaker.md` | Visual |
