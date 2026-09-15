@@ -146,3 +146,26 @@ func TestResponseCapturerStreamingKeepsTrailers(t *testing.T) {
 		t.Fatalf("trailer X-Checksum = %q, want abc123", got)
 	}
 }
+
+func TestRetryAfterSecondsRoundsUp(t *testing.T) {
+	for _, tc := range []struct{ ms, want int64 }{
+		{1, 1}, {900, 1}, {999, 1}, {1000, 1}, {1001, 2}, {1999, 2}, {2000, 2}, {2001, 3},
+	} {
+		if got := retryAfterSeconds(tc.ms); got != tc.want {
+			t.Errorf("retryAfterSeconds(%d) = %d, want %d", tc.ms, got, tc.want)
+		}
+	}
+}
+
+func TestWriteClaimResponseInProgressRetryAfter(t *testing.T) {
+	rec := httptest.NewRecorder()
+	WriteClaimResponse(rec, &ClaimResponse{Result: ResultInProgress, RetryAfterMs: 900})
+	if got := rec.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("Retry-After for 900ms = %q, want 1", got)
+	}
+	rec = httptest.NewRecorder()
+	WriteClaimResponse(rec, &ClaimResponse{Result: ResultInProgress, RetryAfterMs: 1001})
+	if got := rec.Header().Get("Retry-After"); got != "2" {
+		t.Fatalf("Retry-After for 1001ms = %q, want 2", got)
+	}
+}

@@ -472,3 +472,71 @@ func TestPersistRetrySameFenceIsIdempotent(t *testing.T) {
 		t.Fatalf("fail on completed record: want ErrStaleFence, got %v", err)
 	}
 }
+
+func TestReleaseLetsNextClaimWin(t *testing.T) {
+	store, _ := setupTestStore(t)
+	ctx := context.Background()
+
+	first, err := store.Claim(ctx, "scope1", "key-release", "hash-r")
+	if err != nil || first.Result != ResultClaimed {
+		t.Fatalf("claim: %#v %v", first, err)
+	}
+	req := ReleaseRequest{Scope: "scope1", Key: "key-release", FenceToken: first.FenceToken}
+	// A repeat after a lost reply still reports success.
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := store.Release(ctx, req); err != nil {
+			t.Fatalf("release attempt %d: %v", attempt, err)
+		}
+	}
+	second, err := store.Claim(ctx, "scope1", "key-release", "hash-r")
+	if err != nil || second.Result != ResultClaimed {
+		t.Fatalf("claim after release must win, got %#v %v", second, err)
+	}
+}
+
+func TestReleaseStaleFenceKeepsNewerClaim(t *testing.T) {
+	srv := redistest.Start(t)
+	cfg := DefaultConfig()
+	cfg.LockTTL = 100
+	store := NewRedisStore(srv.Client(t), cfg)
+	ctx := context.Background()
+
+	a, err := store.Claim(ctx, "scope1", "key-release-stale", "hash-r")
+	if err != nil || a.Result != ResultClaimed {
+		t.Fatalf("claim A: %#v %v", a, err)
+	}
+	srv.FastForward(200 * time.Millisecond)
+	b, err := store.Claim(ctx, "scope1", "key-release-stale", "hash-r")
+	if err != nil || b.Result != ResultClaimed {
+		t.Fatalf("claim B: %#v %v", b, err)
+	}
+
+	err = store.Release(ctx, ReleaseRequest{Scope: "scope1", Key: "key-release-stale", FenceToken: a.FenceToken})
+	if !errors.Is(err, ErrStaleFence) {
+		t.Fatalf("stale release: want ErrStaleFence, got %v", err)
+	}
+	third, err := store.Claim(ctx, "scope1", "key-release-stale", "hash-r")
+	if err != nil || third.Result != ResultInProgress {
+		t.Fatalf("B's claim must survive a stale release, got %#v %v", third, err)
+	}
+}
+
+func TestReleaseDoesNotDeleteCompletedRecord(t *testing.T) {
+	store, _ := setupTestStore(t)
+	ctx := context.Background()
+
+	c, err := store.Claim(ctx, "scope1", "key-release-done", "hash-r")
+	if err != nil || c.Result != ResultClaimed {
+		t.Fatalf("claim: %#v %v", c, err)
+	}
+	if err := store.Complete(ctx, CompleteRequest{Scope: "scope1", Key: "key-release-done", FenceToken: c.FenceToken, HTTPStatus: 201}); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if err := store.Release(ctx, ReleaseRequest{Scope: "scope1", Key: "key-release-done", FenceToken: c.FenceToken}); !errors.Is(err, ErrStaleFence) {
+		t.Fatalf("release on completed record: want ErrStaleFence, got %v", err)
+	}
+	r, err := store.Claim(ctx, "scope1", "key-release-done", "hash-r")
+	if err != nil || r.Result != ResultReplay {
+		t.Fatalf("completed record must still replay, got %#v %v", r, err)
+	}
+}

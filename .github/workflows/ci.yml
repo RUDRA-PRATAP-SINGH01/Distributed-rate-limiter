@@ -124,10 +124,10 @@ jobs:
       # Idempotency persistence gates (C-06): a retry never re-runs the upstream
       # once it answered, whatever the body size or a mid-body client disconnect; a same-fence retry after a lost reply succeeds; Complete/Fail errors are
       # retried on a detached context, then logged and counted.
-      - name: Idempotency persistence gates (oversized bodies, Complete/Fail retry)
+      - name: Idempotency persistence gates (oversized bodies, Complete/Fail retry, post-claim release)
         run: |
           go test -count=1 -race -timeout 120s ./internal/idempotency/ ./cmd/sidecar/ \
-            -run 'TestResponseCapturerBoundsBuffer$|TestResponseCapturerFlushBeforeCommitKeepsStatus$|TestWriteClaimResponseBodyOmittedHeader$|TestCompleteBodyOmitted$|TestFailBodyOmittedReplayedDuringLock$|TestBodyOmittedStillFenced$|TestSidecar_IdempotentOversizedResponseNotReExecuted$|TestSidecar_IdempotencyPersistRetries$|TestPersistRetrySameFenceIsIdempotent$|TestSidecar_IdempotentClientDisconnectMidBodyNotReExecuted$|TestResponseCapturerStreamingKeepsTrailers$'
+            -run 'TestResponseCapturerBoundsBuffer$|TestResponseCapturerFlushBeforeCommitKeepsStatus$|TestWriteClaimResponseBodyOmittedHeader$|TestCompleteBodyOmitted$|TestFailBodyOmittedReplayedDuringLock$|TestBodyOmittedStillFenced$|TestSidecar_IdempotentOversizedResponseNotReExecuted$|TestSidecar_IdempotencyPersistRetries$|TestPersistRetrySameFenceIsIdempotent$|TestSidecar_IdempotentClientDisconnectMidBodyNotReExecuted$|TestResponseCapturerStreamingKeepsTrailers$|TestReleaseLetsNextClaimWin$|TestReleaseStaleFenceKeepsNewerClaim$|TestReleaseDoesNotDeleteCompletedRecord$|TestRetryAfterSecondsRoundsUp$|TestWriteClaimResponseInProgressRetryAfter$|TestSidecar_PostClaimRejectionReleasesKey$'
 
   test:
     runs-on: ubuntu-latest

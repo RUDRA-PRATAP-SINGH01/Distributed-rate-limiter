@@ -27,6 +27,9 @@ var completeLua string
 //go:embed lua/fail.lua
 var failLua string
 
+//go:embed lua/release.lua
+var releaseLua string
+
 // RedisStore is the production idempotency backend.
 type RedisStore struct {
 	rdb            redis.UniversalClient
@@ -34,6 +37,7 @@ type RedisStore struct {
 	claimScript    *redis.Script
 	completeScript *redis.Script
 	failScript     *redis.Script
+	releaseScript  *redis.Script
 }
 
 func NewRedisStore(rdb redis.UniversalClient, cfg Config) *RedisStore {
@@ -43,6 +47,7 @@ func NewRedisStore(rdb redis.UniversalClient, cfg Config) *RedisStore {
 		claimScript:    redis.NewScript(claimLua),
 		completeScript: redis.NewScript(completeLua),
 		failScript:     redis.NewScript(failLua),
+		releaseScript:  redis.NewScript(releaseLua),
 	}
 }
 
@@ -210,6 +215,37 @@ func (s *RedisStore) Fail(ctx context.Context, req FailRequest) error {
 	}
 
 	metrics.RecordIdempotencyClaim("failed")
+	return nil
+}
+
+// Release deletes a record still in processing under req's fence, so the next
+// request with the key claims it again. It is for requests rejected before the
+// upstream ran (rate-limited, limiter unavailable): unlike Fail it leaves no
+// stored response to replay. A fence that no longer matches (the lease expired
+// and another request owns the key) deletes nothing and returns ErrStaleFence.
+func (s *RedisStore) Release(ctx context.Context, req ReleaseRequest) error {
+	ctx, span := telemetry.StartSpan(ctx, "idempotency.release")
+	defer span.End()
+
+	start := time.Now()
+	result, err := s.releaseScript.Run(ctx, s.rdb,
+		[]string{metaKey(req.Scope, req.Key)},
+		req.FenceToken,
+	).Result()
+	metrics.RecordIdempotencyRedisDuration(time.Since(start).Seconds())
+
+	if err != nil {
+		telemetry.RecordError(span, err)
+		return fmt.Errorf("%w: %w", ErrStoreUnavailable, err)
+	}
+
+	values, ok := result.([]interface{})
+	if !ok || len(values) < 1 || luautil.LuaInt(values[0]) != 1 {
+		telemetry.RecordError(span, ErrStaleFence)
+		return ErrStaleFence
+	}
+
+	metrics.RecordIdempotencyClaim("released")
 	return nil
 }
 

@@ -61,6 +61,16 @@ func decodeHeaders(raw string) map[string]string {
 	return out
 }
 
+// retryAfterSeconds converts ms to whole seconds, rounding up (900ms must not
+// become "0", which tells clients to retry at once) with a minimum of 1.
+func retryAfterSeconds(ms int64) int64 {
+	secs := (ms + 999) / 1000
+	if secs < 1 {
+		secs = 1
+	}
+	return secs
+}
+
 // WriteClaimResponse writes the appropriate HTTP response for a claim outcome.
 func WriteClaimResponse(w http.ResponseWriter, claim *ClaimResponse) {
 	switch claim.Result {
@@ -77,11 +87,7 @@ func WriteClaimResponse(w http.ResponseWriter, claim *ClaimResponse) {
 	case ResultInProgress:
 		w.Header().Set("X-Idempotency-Status", "in_progress")
 		if claim.RetryAfterMs > 0 {
-			secs := claim.RetryAfterMs / 1000
-			if secs < 1 {
-				secs = 1
-			}
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", secs))
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfterSeconds(claim.RetryAfterMs)))
 		}
 		http.Error(w, "request in progress", http.StatusConflict)
 	case ResultHashMismatch:
@@ -118,4 +124,5 @@ type Store interface {
 	Claim(ctx context.Context, scope, key, requestHash string) (*ClaimResponse, error)
 	Complete(ctx context.Context, req CompleteRequest) error
 	Fail(ctx context.Context, req FailRequest) error
+	Release(ctx context.Context, req ReleaseRequest) error
 }

@@ -55,6 +55,13 @@ type FailRequest struct {
 	BodyOmitted bool // same meaning as CompleteRequest.BodyOmitted
 }
 
+// ReleaseRequest drops a processing record whose request never ran upstream.
+type ReleaseRequest struct {
+	Scope      string
+	Key        string
+	FenceToken string
+}
+
 // Config tunes TTLs and size limits for the idempotency store.
 type Config struct {
 	LockTTL         int64 // processing lease (ms)

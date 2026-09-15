@@ -355,15 +355,15 @@ func (s *Sidecar) serveIdempotent(w http.ResponseWriter, r *http.Request, userID
 			s.forwardIdempotent(w, r, scope, idemKey, claim.FenceToken, body)
 			return
 		}
-		s.failIdempotent(r.Context(), scope, idemKey, claim.FenceToken,
-			jsonFailure(http.StatusServiceUnavailable, `{"error":"Rate limiter unavailable"}`))
+		s.releaseIdempotent(r.Context(), scope, idemKey, claim.FenceToken)
 		http.Error(w, "Rate limiter unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
 	if !result.allowed {
-		s.failIdempotent(r.Context(), scope, idemKey, claim.FenceToken,
-			jsonFailure(http.StatusTooManyRequests, `{"error":"Too many requests"}`))
+		// The upstream never ran: release the claim rather than storing the 429,
+		// which would be replayed for the whole LockTTL after tokens refill.
+		s.releaseIdempotent(r.Context(), scope, idemKey, claim.FenceToken)
 		s.writeDenial(w, result.limit, result.remaining, result.retryAfter)
 		return
 	}
@@ -469,7 +469,19 @@ func (s *Sidecar) failIdempotent(ctx context.Context, scope, key, fenceToken str
 	})
 }
 
-// persistIdempotent runs a Complete or Fail write. An unpersisted Complete
+// releaseIdempotent drops the claim of a request rejected before the upstream
+// ran, so a retry claims the key again and gets a fresh limiter decision.
+func (s *Sidecar) releaseIdempotent(ctx context.Context, scope, key, fenceToken string) {
+	s.persistIdempotent(ctx, "release", scope, func(ctx context.Context) error {
+		return s.idempotency.Release(ctx, idempotency.ReleaseRequest{
+			Scope:      scope,
+			Key:        key,
+			FenceToken: fenceToken,
+		})
+	})
+}
+
+// persistIdempotent runs a Complete, Fail or Release write. An unpersisted Complete
 // leaves the key "processing", and once LockTTL expires a retry would run the
 // upstream again, so store errors are retried a few times on a context that
 // ignores client cancellation. A stale fence is final (another owner holds the

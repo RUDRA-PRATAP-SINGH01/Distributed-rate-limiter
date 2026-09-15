@@ -112,6 +112,7 @@ Scope = first 16 bytes (hex) of `SHA256(tenant|user)`.
 | `internal/idempotency/lua` | `claim.lua` | claim / replay / in-progress / reclaim |
 | | `complete.lua` | fence-checked completion |
 | | `fail.lua` | fence-checked failure record |
+| | `release.lua` | fence-checked delete of a processing claim |
 | `internal/circuitbreaker/lua` | `allow.lua` | closed/open/half-open gate |
 | | `record.lua` | outcome + state transition |
 | `internal/routing/lua` | `record_outcome.lua` | EMA + health_score |

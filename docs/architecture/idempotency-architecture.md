@@ -12,6 +12,7 @@ stateDiagram-v2
   Absent --> Processing : claim.lua new claim
   Processing --> Completed : complete.lua with valid fence
   Processing --> Failed : fail.lua with valid fence
+  Processing --> Absent : release.lua with valid fence (rejected before upstream)
   Processing --> Processing : Duplicate in-flight 409
   Processing --> Processing : Lock expired / reclaim with new fence
   Completed --> Completed : Replay cached response
@@ -71,10 +72,11 @@ Scope = `SHA256(tenant|user)` prefix (32 hex chars) — prevents cross-tenant ke
 
 1. Go `Claim()` generates a fresh UUID.
 2. `claim.lua` stores `fence_token` on new claim or expired-lock reclaim.
-3. `complete.lua` / `fail.lua`:
+3. `complete.lua` / `fail.lua` / `release.lua`:
    - `fence_token` must match ARGV; mismatch → `{0}` → Go `ErrStaleFence`
    - same fence and the record already `completed` (complete.lua) / `failed` (fail.lua) → `{1}`: the owner is re-sending after a lost reply, so the retry reports success instead of a persist failure
    - otherwise `status == processing` required
+   - `release.lua` deletes the record only while it is `processing` under the caller's fence; a missing record also returns `{1}` (lost-reply retry)
 4. Stale holder (crashed worker, reclaimed lock) cannot complete old execution.
 
 **Purpose:** after reclaim, the old completer cannot silently succeed.
@@ -92,6 +94,7 @@ Scope = `SHA256(tenant|user)` prefix (32 hex chars) — prevents cross-tenant ke
 | Response body over the limit | Stored as status + headers (`body_ref=omitted`), replayed without body; trailers still reach the live client |
 | Client disconnects mid-body | ReverseProxy aborts the handler (`http.ErrAbortHandler`); the sidecar persists the status + headers it already sent as body-omitted before re-panicking, so a retry replays instead of re-executing |
 | Replay after complete | Cached response, zero upstream |
+| Rate-limited (429) or limiter unavailable (503) **after** the claim | The upstream never ran, so the sidecar `Release`s the claim (fence-checked delete) instead of storing a failure. A retry re-claims and gets a fresh limiter decision; storing the 429 would replay it for the whole `LockTTL` even after tokens refill. Claim-before-limit is kept so replays of completed keys cost no quota |
 
 **Crash window:** owner dead during `processing` lease TTL + upstream already mutated → at-least-once upstream side effects possible. Documented limitation, not hidden.
 
@@ -104,7 +107,7 @@ Scope = `SHA256(tenant|user)` prefix (32 hex chars) — prevents cross-tenant ke
 | 200 + `X-Idempotency-Status: created` | Fresh execution |
 | 200 + `replayed` | Cached success |
 | cached status + `replayed` + `X-Idempotency-Body-Omitted: true` | Cached response whose body was too large to store |
-| 409 + `in_progress` | Another holder active |
+| 409 + `in_progress` | Another holder active; `Retry-After` is the remaining lease rounded **up** to whole seconds (minimum 1) |
 | 422 | Key reused with different request hash |
 | 503 | Redis unavailable |
 
@@ -147,7 +150,7 @@ Idempotency enabled → sidecar `cb:central-limiter` guard on limiter HTTP; opti
 
 | File | Role |
 |------|------|
-| `internal/idempotency/store.go` | Claim/Complete/Fail |
+| `internal/idempotency/store.go` | Claim/Complete/Fail/Release |
 | `internal/idempotency/lua/*.lua` | Atomic semantics |
 | `cmd/sidecar/main.go` | `serveIdempotent`, `forwardIdempotent` |
 | `internal/idempotency/store.go` | Claim/Complete/Fail |

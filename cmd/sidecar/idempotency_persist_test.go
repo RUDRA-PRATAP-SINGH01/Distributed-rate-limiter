@@ -489,3 +489,67 @@ func TestSidecar_IdempotentClientDisconnectMidBodyNotReExecuted(t *testing.T) {
 		t.Fatalf("upstream called %d times, want 1", calls)
 	}
 }
+
+// A request rate-limited (or refused because the limiter is down) after it
+// claimed its key never ran upstream, so the retry must get a fresh decision
+// instead of a stored 429/503 replayed for the whole LockTTL.
+func TestSidecar_PostClaimRejectionReleasesKey(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(f *testFixture)
+		reject  int
+		recover func(f *testFixture)
+	}{
+		{
+			"rate limited",
+			func(f *testFixture) { f.limiterHandler.allowed = false },
+			http.StatusTooManyRequests,
+			func(f *testFixture) { f.limiterHandler.allowed = true },
+		},
+		{
+			"limiter unavailable",
+			func(f *testFixture) { f.limiterHandler.statusCode = http.StatusInternalServerError },
+			http.StatusServiceUnavailable,
+			func(f *testFixture) { f.limiterHandler.statusCode = 0 },
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture, cleanup := newTestFixture(t, false, 30*time.Millisecond, false)
+			defer cleanup()
+
+			cfg := idempotency.DefaultConfig() // 60s LockTTL: a stored failure would outlive the test
+			fixture.sidecar.SetIdempotency(idempotency.NewRedisStore(fixture.rdb, cfg), cfg)
+
+			post := func() *http.Response {
+				req := httptest.NewRequest(http.MethodPost, "/api/orders", strings.NewReader(`{"n":1}`))
+				req.Header.Set(identity.UserIDHeader, "user-release")
+				req.Header.Set("Idempotency-Key", "k-release")
+				rr := httptest.NewRecorder()
+				fixture.sidecar.ServeHTTP(rr, req)
+				return rr.Result()
+			}
+
+			fixture.limiterHandler.mu.Lock()
+			tc.setup(fixture)
+			fixture.limiterHandler.mu.Unlock()
+			if resp := post(); resp.StatusCode != tc.reject {
+				t.Fatalf("first call: want %d, got %d", tc.reject, resp.StatusCode)
+			}
+
+			fixture.limiterHandler.mu.Lock()
+			tc.recover(fixture)
+			fixture.limiterHandler.mu.Unlock()
+			resp := post()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("retry after recovery: want 200, got %d (replay header %q)", resp.StatusCode, resp.Header.Get("X-Idempotency-Status"))
+			}
+			if got := resp.Header.Get("X-Idempotency-Status"); got != "created" {
+				t.Fatalf("retry must be a fresh execution, X-Idempotency-Status = %q", got)
+			}
+			if n := fixture.upstreamCalls(); n != 1 {
+				t.Fatalf("upstream calls = %d, want 1", n)
+			}
+		})
+	}
+}

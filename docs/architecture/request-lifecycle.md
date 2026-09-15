@@ -113,7 +113,7 @@ sequenceDiagram
         S->>L: checkRateLimit (normal quota check)
         alt denied
             L-->>S: 429
-            S->>I: Complete(429 body)
+            S->>I: Release(fence)
             S-->>C: 429
         else allowed
             L-->>S: 200
@@ -239,7 +239,7 @@ Sidecar limiter HTTP timeouts: `SIDECAR_LIMITER_HTTP_TIMEOUT_MS` default 1500ms 
 1. **Allow never cached for serve**: Expired or `Allowed=true` cache entries do **not** skip the limiter (`serveNormal`).
 2. **Denial cache does not weaken quota**: Only previously denied state is replayed; new allows come from Redis.
 3. **One token per admitted request**: every cache miss makes its own limiter call, so a concurrent burst of N with K tokens left forwards exactly K (C-04).
-4. **Idempotent deny persists**: On 429, `Complete` — same denial on replay (`serveIdempotent` lines 295–300).
+4. **Idempotent deny is not stored**: the key is claimed before the limiter call (replays of completed keys stay free), but a 429 (or a limiter-unavailable 503) means the upstream never ran, so `serveIdempotent` calls `Release` (fence-checked delete) instead of `Complete`/`Fail`. A retry re-claims the key and gets a fresh limiter decision, rather than a stored 429 replayed for the whole `LockTTL`.
 5. **Hierarchical endpoint**: Sidecar sends `r.URL.Path` as the `endpoint` query parameter.
 6. **Status code separation**: 429 = quota; 503 = infrastructure/policy unavailable.
 
