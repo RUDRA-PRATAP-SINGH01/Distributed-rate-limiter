@@ -541,3 +541,21 @@ func TestSidecarMain_RefusesWeakKey(t *testing.T) {
 		})
 	}
 }
+
+func TestParseUpstreamURL(t *testing.T) {
+	for _, raw := range []string{"http://localhost:9000", "https://api.example.com/base"} {
+		u, err := parseUpstreamURL(raw)
+		if err != nil || u.Host == "" {
+			t.Errorf("parseUpstreamURL(%q) = %v, %v; want a parsed URL", raw, u, err)
+		}
+	}
+	// Empty is valid: routing mode supplies the upstream.
+	if u, err := parseUpstreamURL(""); err != nil || u == nil {
+		t.Errorf("parseUpstreamURL(\"\") = %v, %v; want empty URL, nil", u, err)
+	}
+	for _, raw := range []string{"localhost:9000", "://bad", "http://", "ftp://host", "/just/a/path", "http://exa mple.com"} {
+		if u, err := parseUpstreamURL(raw); err == nil {
+			t.Errorf("parseUpstreamURL(%q) = %v, nil; want an error", raw, u)
+		}
+	}
+}

@@ -110,11 +110,11 @@ func TestSidecar_CacheIsolation(t *testing.T) {
 	// Case 2: tenant="a", user="bc", path="/v1"
 	reqA := httptest.NewRequest(http.MethodGet, "/v1", nil)
 	reqA.Header.Set("X-Tenant-ID", "ab")
-	keyA := fixture.sidecar.cacheKey(reqA, "c") // "ab|c|/v1"
+	keyA := cacheKeyFor(t, fixture.sidecar, reqA, "c") // "ab|c|/v1"
 
 	reqB := httptest.NewRequest(http.MethodGet, "/v1", nil)
 	reqB.Header.Set("X-Tenant-ID", "a")
-	keyB := fixture.sidecar.cacheKey(reqB, "bc") // "a|bc|/v1"
+	keyB := cacheKeyFor(t, fixture.sidecar, reqB, "bc") // "a|bc|/v1"
 
 	if keyA == keyB {
 		t.Fatalf("cache key collision: keyA %q equals keyB %q", keyA, keyB)
@@ -421,4 +421,14 @@ func TestSidecar_DenialCacheCounterUnderChurn(t *testing.T) {
 	if got := s.cacheSize.Load(); got != 0 {
 		t.Fatalf("cacheSize = %d after sweeping everything, want 0", got)
 	}
+}
+
+// cacheKeyFor resolves the tenant the way ServeHTTP does, then builds the key.
+func cacheKeyFor(t *testing.T, s *Sidecar, r *http.Request, userID string) string {
+	t.Helper()
+	tenantID, err := identity.ResolveTenantID(r, s.allowQueryUserID)
+	if err != nil {
+		t.Fatalf("resolve tenant: %v", err)
+	}
+	return s.cacheKey(r, tenantID, userID)
 }

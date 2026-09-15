@@ -74,7 +74,7 @@ func TestSidecar_QueryTenantIgnoredWhenDisallowed(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/api/data?tenant_id=spoofed-tenant", nil)
 	req.Header.Set(identity.UserIDHeader, "user-n07")
-	if got := fixture.sidecar.cacheKey(req, "user-n07"); !strings.HasPrefix(got, identity.DefaultTenant+"|") {
+	if got := cacheKeyFor(t, fixture.sidecar, req, "user-n07"); !strings.HasPrefix(got, identity.DefaultTenant+"|") {
 		t.Fatalf("query tenant must not enter cache key, got %q", got)
 	}
 
@@ -145,7 +145,7 @@ func TestSidecar_CacheKeyIsTenantScoped(t *testing.T) {
 	key := func(tenant string) string {
 		req := httptest.NewRequest(http.MethodGet, "/api/data", nil)
 		req.Header.Set(identity.TenantIDHeader, tenant)
-		return fixture.sidecar.cacheKey(req, "alice")
+		return cacheKeyFor(t, fixture.sidecar, req, "alice")
 	}
 	if a, b := key("tenant-a"), key("tenant-b"); a == b {
 		t.Fatalf("same user in two tenants shares denial-cache key %q", a)

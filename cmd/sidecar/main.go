@@ -62,7 +62,7 @@ type limitResult struct {
 const defaultDenialCacheCap int64 = 10000
 
 type Sidecar struct {
-	upstreamURL      string
+	upstreamTarget   *url.URL // parsed once at startup; empty when routing supplies the upstream
 	limiterURL       string
 	internalAPIKey   string
 	metricsAPIKey    string
@@ -91,12 +91,12 @@ func NewSidecar(
 	useHierarchical, allowQueryUserID bool,
 	allowedPaths []string,
 ) *Sidecar {
-	target, err := url.Parse(upstream)
+	target, err := parseUpstreamURL(upstream)
 	if err != nil {
 		logging.Fatal("invalid UPSTREAM_URL", "error", err)
 	}
 	return &Sidecar{
-		upstreamURL:      upstream,
+		upstreamTarget:   target,
 		limiterURL:       limiter,
 		internalAPIKey:   internalAPIKey,
 		metricsAPIKey:    metricsAPIKey,
@@ -113,6 +113,22 @@ func NewSidecar(
 			return p
 		}(),
 	}
+}
+
+// parseUpstreamURL validates UPSTREAM_URL once at startup. An empty value is
+// allowed (routing mode supplies the upstream) and yields an empty URL.
+func parseUpstreamURL(raw string) (*url.URL, error) {
+	if raw == "" {
+		return &url.URL{}, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("must be an absolute http(s) URL with a host, got %q", raw)
+	}
+	return u, nil
 }
 
 func (s *Sidecar) denialCacheCap() int64 {
@@ -195,21 +211,13 @@ func (s *Sidecar) SetLimiterCircuit(b *circuitbreaker.Breaker) {
 	s.limiterCircuit = b
 }
 
-func (s *Sidecar) tenantID(r *http.Request) string {
-	id, err := identity.ResolveTenantID(r, s.allowQueryUserID)
-	if err != nil {
-		return identity.DefaultTenant
-	}
-	return id
-}
-
 // cacheKey scopes entries by tenant + user + path in hierarchical mode so
 // /api/login and /api/search maintain separate endpoint buckets.
-func (s *Sidecar) cacheKey(r *http.Request, userID string) string {
+func (s *Sidecar) cacheKey(r *http.Request, tenantID, userID string) string {
 	if !s.useHierarchical {
 		return userID
 	}
-	return s.tenantID(r) + "|" + userID + "|" + r.URL.Path
+	return tenantID + "|" + userID + "|" + r.URL.Path
 }
 
 func normalizeHTTPPath(p string) string {
@@ -259,21 +267,22 @@ func (s *Sidecar) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if _, err := identity.ResolveTenantID(r, s.allowQueryUserID); err != nil {
+	tenantID, err := identity.ResolveTenantID(r, s.allowQueryUserID)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if s.idempotency != nil && idemKey != "" && idempotency.IsMutatingMethod(r.Method) {
-		s.serveIdempotent(w, r, userID, idemKey)
+		s.serveIdempotent(w, r, userID, tenantID, idemKey)
 		return
 	}
 
-	s.serveNormal(w, r, userID)
+	s.serveNormal(w, r, userID, tenantID)
 }
 
-func (s *Sidecar) serveIdempotent(w http.ResponseWriter, r *http.Request, userID, idemKey string) {
+func (s *Sidecar) serveIdempotent(w http.ResponseWriter, r *http.Request, userID, tenantID, idemKey string) {
 	ctx := r.Context()
 	ctx, span := telemetry.StartSpan(ctx, "sidecar.idempotency")
 	defer span.End()
@@ -295,7 +304,7 @@ func (s *Sidecar) serveIdempotent(w http.ResponseWriter, r *http.Request, userID
 		return
 	}
 
-	scope := idempotency.BuildScope(s.tenantID(r), userID)
+	scope := idempotency.BuildScope(tenantID, userID)
 	reqHash := idempotency.Fingerprint(r.Method, r.URL.Path, r.URL.RawQuery, body)
 
 	claim, err := s.idempotency.Claim(ctx, scope, idemKey, reqHash)
@@ -312,7 +321,7 @@ func (s *Sidecar) serveIdempotent(w http.ResponseWriter, r *http.Request, userID
 				"operation", "idempotency_claim",
 				"fail_open", true,
 			)
-			s.serveNormal(w, r, userID)
+			s.serveNormal(w, r, userID, tenantID)
 			return
 		}
 		http.Error(w, "Idempotency store unavailable", http.StatusServiceUnavailable)
@@ -343,7 +352,7 @@ func (s *Sidecar) serveIdempotent(w http.ResponseWriter, r *http.Request, userID
 	}
 
 	// Detached from client cancellation for the same reason as in serveNormal.
-	result, err := s.checkRateLimit(context.WithoutCancel(ctx), r, userID)
+	result, err := s.checkRateLimit(context.WithoutCancel(ctx), r, userID, tenantID)
 	if err != nil {
 		metrics.RecordDependencyFailure("central_limiter", "sidecar_idempotent", time.Since(start).Seconds())
 		logging.Error(ctx, "rate limit check failed",
@@ -421,8 +430,7 @@ func (s *Sidecar) forwardIdempotent(w http.ResponseWriter, r *http.Request, scop
 			return
 		}
 	} else {
-		target, _ := url.Parse(s.upstreamURL)
-		r.Host = target.Host
+		r.Host = s.upstreamTarget.Host
 		s.proxy.ServeHTTP(capturer, r)
 	}
 	s.persistCaptured(r.Context(), scope, idemKey, fenceToken, capturer.Commit())
@@ -531,7 +539,7 @@ retry:
 	)
 }
 
-func (s *Sidecar) serveNormal(w http.ResponseWriter, r *http.Request, userID string) {
+func (s *Sidecar) serveNormal(w http.ResponseWriter, r *http.Request, userID, tenantID string) {
 	ctx := r.Context()
 	ctx, span := telemetry.StartSpan(ctx, "sidecar.proxy",
 		attribute.String("http.path", r.URL.Path),
@@ -540,7 +548,7 @@ func (s *Sidecar) serveNormal(w http.ResponseWriter, r *http.Request, userID str
 	r = r.WithContext(ctx)
 	start := time.Now()
 
-	cacheKey := s.cacheKey(r, userID)
+	cacheKey := s.cacheKey(r, tenantID, userID)
 	logging.Debug(ctx, "processing proxied request",
 		"component", "sidecar",
 		"operation", "proxy",
@@ -580,7 +588,7 @@ func (s *Sidecar) serveNormal(w http.ResponseWriter, r *http.Request, userID str
 	// Each request spends its own token. The call ignores client cancellation
 	// (the limiter HTTP client's timeout bounds it) so a disconnect cannot leave
 	// a circuit-breaker probe taken but unrecorded.
-	result, err := s.checkRateLimit(context.WithoutCancel(ctx), r, userID)
+	result, err := s.checkRateLimit(context.WithoutCancel(ctx), r, userID, tenantID)
 	if err != nil {
 		elapsed := time.Since(start).Seconds()
 		metrics.RecordDependencyFailure("central_limiter", "sidecar", elapsed)
@@ -631,7 +639,7 @@ func (s *Sidecar) writeDenial(w http.ResponseWriter, limit, remaining int, retry
 	http.Error(w, "Too many requests", http.StatusTooManyRequests)
 }
 
-func (s *Sidecar) checkRateLimit(ctx context.Context, r *http.Request, userID string) (limitResult, error) {
+func (s *Sidecar) checkRateLimit(ctx context.Context, r *http.Request, userID, tenantID string) (limitResult, error) {
 	ctx, span := telemetry.StartSpan(ctx, "sidecar.rate_limit_check",
 		attribute.Bool("hierarchical", s.useHierarchical),
 	)
@@ -694,9 +702,7 @@ func (s *Sidecar) checkRateLimit(ctx context.Context, r *http.Request, userID st
 	if s.internalAPIKey != "" {
 		req.Header.Set(auth.InternalAPIKeyHeader, s.internalAPIKey)
 	}
-	if tenantID, err := identity.ResolveTenantID(r, s.allowQueryUserID); err == nil {
-		req.Header.Set(identity.TenantIDHeader, tenantID)
-	}
+	req.Header.Set(identity.TenantIDHeader, tenantID)
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
@@ -795,8 +801,7 @@ func (s *Sidecar) forwardRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, _ := url.Parse(s.upstreamURL)
-	r.Host = target.Host
+	r.Host = s.upstreamTarget.Host
 	s.proxy.ServeHTTP(w, r)
 }
 
