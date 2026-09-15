@@ -3,6 +3,7 @@ package routing
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,12 @@ const (
 	HeaderGatewayScore    = "X-Gateway-Score"
 	HeaderGatewayFailover = "X-Gateway-Failover"
 )
+
+// ErrResponseCopy is returned by Forward when the upstream answered but its
+// response could not be copied to the client in full (upstream reset or client
+// gone mid-body). The status line is already sent, so callers must not write
+// an error response; they abort the client connection instead.
+var ErrResponseCopy = errors.New("copy upstream response")
 
 // Router performs intelligent gateway selection with failover.
 type Router struct {
@@ -197,8 +204,12 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *http.R
 			attribute.Float64("gateway.score", candidate.Score),
 			attribute.Bool("gateway.failover", failover),
 		)
-		copyResponse(w, resp)
+		copyErr := copyResponse(w, resp)
 		_ = resp.Body.Close()
+		if copyErr != nil {
+			telemetry.RecordError(span, copyErr)
+			return fmt.Errorf("%w: %w", ErrResponseCopy, copyErr)
+		}
 		return nil
 	}
 
@@ -242,7 +253,7 @@ func (r *Router) execute(ctx context.Context, original *http.Request, body []byt
 	return r.client.Do(req)
 }
 
-func copyResponse(w http.ResponseWriter, resp *http.Response) {
+func copyResponse(w http.ResponseWriter, resp *http.Response) error {
 	for k, vals := range resp.Header {
 		for _, v := range vals {
 			w.Header().Add(k, v)
@@ -250,8 +261,9 @@ func copyResponse(w http.ResponseWriter, resp *http.Response) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	// The status line is already sent, so a mid-stream copy failure cannot be
-	// turned into an error response — the client sees a truncated body.
-	_, _ = io.Copy(w, resp.Body)
+	// turned into an error response; the caller aborts the connection.
+	_, err := io.Copy(w, resp.Body)
+	return err
 }
 
 // Store exposes the Redis store for admin APIs.

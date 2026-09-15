@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/idempotency"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/identity"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/logging"
+	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/routing"
 	"github.com/RUDRA-PRATAP-SINGH01/Distributed-Rate-Limiter/internal/telemetry"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -549,6 +551,150 @@ func TestSidecar_PostClaimRejectionReleasesKey(t *testing.T) {
 			}
 			if n := fixture.upstreamCalls(); n != 1 {
 				t.Fatalf("upstream calls = %d, want 1", n)
+			}
+		})
+	}
+}
+
+// enableRouting sends the fixture's traffic through the routing path with its
+// upstream as the only gateway.
+func enableRouting(t *testing.T, f *testFixture) {
+	t.Helper()
+	rcfg := routing.DefaultConfig()
+	rcfg.AllowPrivate = true // the test upstream listens on loopback
+	router := routing.NewRouter(routing.NewRedisStore(f.rdb, rcfg), nil, rcfg, nil)
+	if err := router.Seed(context.Background(), []routing.Gateway{{ID: "gw-1", URL: f.upstreamURL, Weight: 100}}); err != nil {
+		t.Fatal(err)
+	}
+	f.sidecar.SetRouter(router)
+}
+
+func gzipBytes(t *testing.T, s string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write([]byte(s)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// A client that sends Accept-Encoding: gzip gets the upstream's compressed
+// bytes; the replay must carry Content-Encoding (and Vary) too, or the client
+// receives binary garbage.
+func TestSidecar_IdempotentReplayKeepsContentEncoding(t *testing.T) {
+	for _, routed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("routing=%v", routed), func(t *testing.T) {
+			fixture, cleanup := newTestFixture(t, false, 30*time.Millisecond, false)
+			defer cleanup()
+			cfg := idempotency.DefaultConfig()
+			fixture.sidecar.SetIdempotency(idempotency.NewRedisStore(fixture.rdb, cfg), cfg)
+			if routed {
+				enableRouting(t, fixture)
+			}
+
+			const payload = `{"order":"created"}`
+			compressed := gzipBytes(t, payload)
+			fixture.upstreamHandler.customFn = func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Vary", "Accept-Encoding")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write(compressed)
+			}
+
+			post := func() *http.Response {
+				req := httptest.NewRequest(http.MethodPost, "/api/orders", strings.NewReader(`{"n":1}`))
+				req.Header.Set(identity.UserIDHeader, "user-persist")
+				req.Header.Set("Idempotency-Key", "k-gzip")
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept-Encoding", "gzip")
+				rr := httptest.NewRecorder()
+				fixture.sidecar.ServeHTTP(rr, req)
+				return rr.Result()
+			}
+
+			for i, want := range []string{"created", "replayed"} {
+				resp := post()
+				if got := resp.Header.Get("X-Idempotency-Status"); got != want {
+					t.Fatalf("call %d: X-Idempotency-Status=%q, want %q", i+1, got, want)
+				}
+				if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+					t.Fatalf("call %d: Content-Encoding=%q, want gzip", i+1, got)
+				}
+				if got := resp.Header.Get("Vary"); got != "Accept-Encoding" {
+					t.Fatalf("call %d: Vary=%q, want Accept-Encoding", i+1, got)
+				}
+				zr, err := gzip.NewReader(resp.Body)
+				if err != nil {
+					t.Fatalf("call %d: body is not gzip: %v", i+1, err)
+				}
+				plain, err := io.ReadAll(zr)
+				if err != nil || string(plain) != payload {
+					t.Fatalf("call %d: decoded body %q err %v, want %q", i+1, plain, err, payload)
+				}
+			}
+			if calls := fixture.upstreamCalls(); calls != 1 {
+				t.Fatalf("upstream called %d times, want 1", calls)
+			}
+		})
+	}
+}
+
+// An upstream that dies mid-body has already executed: the truncated body must
+// not be stored as complete, and the retry must not run the upstream again.
+func TestSidecar_IdempotentUpstreamResetMidBodyNotStoredAsComplete(t *testing.T) {
+	for _, routed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("routing=%v", routed), func(t *testing.T) {
+			fixture, cleanup := newTestFixture(t, false, 30*time.Millisecond, false)
+			defer cleanup()
+			cfg := idempotency.DefaultConfig()
+			fixture.sidecar.SetIdempotency(idempotency.NewRedisStore(fixture.rdb, cfg), cfg)
+			if routed {
+				enableRouting(t, fixture)
+			}
+
+			fixture.upstreamHandler.customFn = func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "1000")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"partial":`))
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler) // closes the connection mid-body
+			}
+
+			front := httptest.NewServer(fixture.sidecar)
+			defer front.Close()
+			req, _ := http.NewRequest(http.MethodPost, front.URL+"/api/orders", strings.NewReader(`{"n":1}`))
+			req.Header.Set(identity.UserIDHeader, "user-persist")
+			req.Header.Set("Idempotency-Key", "k-reset")
+			req.Header.Set("Content-Type", "application/json")
+			// Headers are still buffered when the body breaks, so the client sees
+			// the aborted connection either as a failed request or a failed read;
+			// what it must never see is a cleanly finished truncated body.
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				_, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if readErr == nil {
+					t.Fatal("client read a truncated body without an error")
+				}
+			}
+
+			retry := postIdempotent(fixture, "k-reset", nil)
+			if got := retry.Header().Get("X-Idempotency-Status"); got != "replayed" || retry.Code != http.StatusCreated {
+				t.Fatalf("retry: %d X-Idempotency-Status=%q, want 201 replayed", retry.Code, got)
+			}
+			if retry.Header().Get(idempotency.BodyOmittedHeader) != "true" {
+				t.Fatal("retry should replay status without the truncated body")
+			}
+			if retry.Body.Len() != 0 {
+				t.Fatalf("truncated body replayed: %q", retry.Body.String())
+			}
+			if calls := fixture.upstreamCalls(); calls != 1 {
+				t.Fatalf("upstream called %d times, want 1", calls)
 			}
 		})
 	}

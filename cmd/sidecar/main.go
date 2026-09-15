@@ -398,6 +398,18 @@ func (s *Sidecar) forwardIdempotent(w http.ResponseWriter, r *http.Request, scop
 	}()
 	if s.router != nil {
 		if err := s.router.Forward(r.Context(), capturer, r, body); err != nil {
+			if errors.Is(err, routing.ErrResponseCopy) {
+				// The upstream already ran and the body was cut short. Abort like
+				// ReverseProxy does: the deferred recover stores status + headers
+				// with the body omitted, so the truncated body is never replayed
+				// as complete and the upstream is not re-executed.
+				logging.Error(r.Context(), "routing response copy failed",
+					"component", "sidecar",
+					"operation", "upstream_proxy",
+					"error", err,
+				)
+				panic(http.ErrAbortHandler)
+			}
 			logging.Error(r.Context(), "routing forward failed",
 				"component", "sidecar",
 				"operation", "upstream_proxy",
@@ -762,6 +774,16 @@ func (s *Sidecar) forwardRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.router.Forward(ctx, w, r, body); err != nil {
+			if errors.Is(err, routing.ErrResponseCopy) {
+				// Headers are sent; abort so the client sees a failed transfer
+				// instead of a cleanly terminated truncated body.
+				logging.Error(ctx, "routing response copy failed",
+					"component", "sidecar",
+					"operation", "upstream_proxy",
+					"error", err,
+				)
+				panic(http.ErrAbortHandler)
+			}
 			logging.Error(ctx, "routing forward failed",
 				"component", "sidecar",
 				"operation", "upstream_proxy",

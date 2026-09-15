@@ -17,6 +17,8 @@ const BodyOmittedHeader = "X-Idempotency-Body-Omitted"
 // Whitelisted response headers replayed to clients (lowercase keys).
 var replayHeaderAllowlist = map[string]struct{}{
 	"content-type":     {},
+	"content-encoding": {}, // stored bytes are the upstream's (possibly gzipped) ones
+	"vary":             {},
 	"x-request-id":     {},
 	"x-correlation-id": {},
 }

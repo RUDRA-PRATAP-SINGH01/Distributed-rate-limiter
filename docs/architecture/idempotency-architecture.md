@@ -36,6 +36,8 @@ Large bodies: `idem:body:{scope}:{key}` STRING when > inline threshold (default 
 
 Oversized bodies (> `IDEMPOTENCY_MAX_BODY_BYTES`, default 1 MiB): `ResponseCapturer` stops buffering at the limit and streams the rest to the client; `complete.lua` / `fail.lua` store status + headers with `body_ref=omitted` and no body. Replays carry `X-Idempotency-Body-Omitted: true` and an empty body; upstream is not called again.
 
+Replayed headers are an allowlist (`Content-Type`, `Content-Encoding`, `Vary`, `X-Request-Id`, `X-Correlation-Id`); `Content-Encoding` is required because the stored body is the upstream's bytes, which are gzipped when the client sent `Accept-Encoding: gzip`. A response cut short mid-body (upstream reset, client gone) is never stored as a complete body: the client connection is aborted and status + headers are stored body-omitted, on both the proxy and routing paths.
+
 ---
 
 ## Request flow
