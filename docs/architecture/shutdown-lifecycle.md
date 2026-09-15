@@ -21,6 +21,7 @@ sequenceDiagram
   M->>A: Shutdown(5s timeout)
   M->>H: Shutdown(5s) — stop accepting, drain handlers
   Note over H: /check in-flight complete or timeout
+  M->>M: stopOverrideRefresh()
   alt audit async enabled
     M->>Aud: Shutdown(5s)
     Aud->>Aud: close queue → workers drain append.lua
@@ -75,7 +76,7 @@ Sidecar **no audit store** — simpler ordering.
 
 Background tasks stopped **before** HTTP drain:
 
-1. Denial cache sweeper (`StartCacheSweeper`, 10 s tick)
+1. Denial cache sweeper (`StartCacheSweeper`, 500 ms tick)
 2. Gateway health probe goroutine
 
 ---

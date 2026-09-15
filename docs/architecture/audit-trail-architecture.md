@@ -1,4 +1,4 @@
-﻿# Audit Trail Architecture
+# Audit Trail Architecture
 
 The limiter can persist an audit record for every allow/deny decision in Redis (`ENABLE_AUDIT_TRAIL`, default on). The hot path is decoupled via **async workers + bounded queue**; on shutdown, the queue drains before Redis close.
 
@@ -8,11 +8,11 @@ The limiter can persist an audit record for every allow/deny decision in Redis (
 
 | Key | Type | Purpose |
 |-----|------|---------|
-| `audit:event:{uuid}` | HASH | Full event payload |
-| `audit:idx:ts` | ZSET | Time-range search |
-| `audit:idx:tenant:{id}` | ZSET | Tenant filter |
-| `audit:idx:user:{id}` | ZSET | User filter |
-| `audit:idx:req:{requestID}` | STRING | Point lookup |
+| `audit:{audit}:event:{uuid}` | HASH | Full event payload |
+| `audit:{audit}:idx:ts` | ZSET | Time-range search |
+| `audit:{audit}:idx:tenant:{id}` | ZSET | Tenant filter |
+| `audit:{audit}:idx:user:{id}` | ZSET | User filter (capped at 1000) |
+| `audit:{audit}:idx:req:{requestID}` | STRING | Point lookup |
 
 Append: `append.lua` — atomic event write + index ZADD + retention trim (`AUDIT_MAX_EVENTS`, `AUDIT_RETENTION_HOURS`).
 
@@ -81,24 +81,24 @@ sequenceDiagram
   OS->>L: signal
   L->>Admin: Shutdown(5s)
   L->>HTTP: Shutdown(5s) — drain in-flight checks
+  L->>L: stopOverrideRefresh()
   L->>Audit: Shutdown(5s) — close queue, wait workers
-  alt workers done
-    Audit-->>L: nil
-    L->>Redis: Close() — RedisCloseSafe() == true
-  else timeout
-    Audit-->>L: context.DeadlineExceeded
-    Note over L: Skip Redis close if workers still active
+  L->>L: otelShutdown(5s)
+  alt RedisCloseSafe()
+    L->>Redis: Close() — workers stopped
+  else workers still active
+    Note over L: Skip Redis close + warn
   end
-  L->>L: otelShutdown
 ```
 
 **Ordering (`cmd/limiter/main.go`):**
 
 1. Admin server shutdown
 2. Main HTTP server shutdown (in-flight `/check` complete)
-3. **Audit drain** (if async enabled)
-4. OpenTelemetry flush
-5. Redis close **only if** `auditStore.RedisCloseSafe()`
+3. Stop override generation refresh poller
+4. **Audit drain** (if async enabled)
+5. OpenTelemetry flush
+6. Redis close **only if** `auditStore.RedisCloseSafe()`
 
 `RedisCloseSafe()` → `state == stateStopped` for async audit.
 
@@ -134,4 +134,3 @@ Tests: `internal/audit/shutdown_test.go` — drain, ordering, idempotent shutdow
 | `internal/audit/store.go` | Record, search |
 | `internal/audit/shutdown.go` | Worker drain |
 | `internal/audit/lua/append.lua` | Atomic append |
-| `internal/audit/shutdown.go` | Graceful drain |

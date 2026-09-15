@@ -1,4 +1,4 @@
-﻿# Observability Architecture
+# Observability Architecture
 
 Three pillars — **metrics**, **traces**, **structured logs** — form one correlated stack. Design goal: production debug without per-user metric labels (OOM safe).
 
@@ -77,7 +77,7 @@ Representative span names:
 
 | Location | Span |
 |----------|------|
-| `cmd/limiter/main.go` | `limiter.check`, `limiter.check_hierarchical` |
+| `cmd/limiter/check_handlers.go` | `limiter.check`, `limiter.check_hierarchical` |
 | `cmd/sidecar/main.go` | `sidecar.proxy`, `sidecar.rate_limit_check`, `sidecar.idempotency` |
 | `internal/idempotency/store.go` | `idempotency.claim`, `complete`, `fail` |
 | `internal/routing/router.go` | `sidecar.intelligent_route` |
