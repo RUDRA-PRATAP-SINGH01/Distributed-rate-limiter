@@ -28,7 +28,7 @@ flowchart TB
 
     subgraph Core["Authoritative enforcement"]
         LM[rate-limiter :8080]
-        CB[cb:redis circuit]
+        CB[cb:redis LocalStore]
         ALG[Token bucket / Sliding window / Hierarchical Lua]
         LM --> CB
         LM --> ALG
@@ -37,7 +37,6 @@ flowchart TB
     subgraph Data["Shared state"]
         R[(Redis :6379)]
         ALG --> R
-        CB --> R
         IDEM[idempotency keys]
         AUD[audit indexes]
         IDEM --> R
@@ -120,14 +119,14 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 
 | State | Owner | Storage | Replica view |
 |-------|-------|---------|----------------|
-| Quota tokens / window counts | **Limiter + Redis** | `rate:*`, `sw:*` keys | Fleet-wide consistent (Lua atomic) |
+| Quota tokens / window counts | **Limiter + Redis** | `rate:flat:*`, `sw:*` keys | Fleet-wide consistent (Lua atomic) |
 | Hierarchical buckets | **Limiter + Redis** | `rate:global`, `rate:tenant:*`, `rate:user:*`, `rate:endpoint:*` | Single Lua RTT, 4 keys |
 | Runtime limit overrides | **Admin → Redis** | override keys + `config:generation` | Limiter local `sync.Map` cache (hits and misses), generation-validated; other replicas' writes apply within 1 s |
-| Redis circuit (`cb:redis`) | **Limiter** | Redis hash | Shared across limiter replicas |
+| Redis circuit (`cb:redis`) | **Limiter** | In-process `LocalStore` | Per limiter replica (stays trippable during Redis outage) |
 | Central-limiter circuit (`cb:central-limiter`) | **Sidecar** | Redis hash | Per sidecar fleet, idempotency/routing paths |
 | Denial cache | **Sidecar process** | `sync.Map` | **Not** shared across sidecar replicas |
-| Idempotency records | **Sidecar + Redis** | scope/key hashes | Shared; fencing tokens |
-| Audit events | **Limiter + Redis** | `audit:event:*`, indexes | Best-effort async append |
+| Idempotency records | **Sidecar + Redis** | `idem:{scope}:meta:*`, `idem:{scope}:body:*` | Shared; fencing tokens |
+| Audit events | **Limiter + Redis** | `audit:{audit}:event:*`, `audit:{audit}:idx:*` | Best-effort async append |
 | Routing gateway health | **Sidecar + Redis** | routing store keys | Probe loop per sidecar |
 
 ## Implementation Evidence
@@ -139,7 +138,7 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 | `cmd/limiter/main.go` — `main()` | Redis fail-fast startup, algorithm switch, `/check`, `/check_hierarchical` |
 | `cmd/limiter/config.go` — `LoadConfig` | `PORT=8080`, `ADMIN_PORT=8082` defaults |
 | `cmd/limiter/admin_api.go` — `startAdminServer` | Admin API isolated port |
-| `internal/limiter/redis_atomic_token_bucket.go` | Flat token bucket Lua (`rate:{userID}`) |
+| `internal/limiter/redis_atomic_token_bucket.go` | Flat token bucket Lua (`rate:flat:{userID}`) |
 | `internal/limiter/redis_sliding_window.go` | Sliding window Lua (`sw:{userID}`) |
 | `internal/limiter/hierarchical.go` | Four-level hierarchical Lua |
 | `internal/circuitbreaker/store.go` | `cb:{target}` allow/record Lua |
@@ -170,7 +169,7 @@ Sidecar: all proxied paths on `/`; `/health` and `/metrics` are separate mux rou
 
 ## Concurrency
 
-- **Sidecar**: `sync.Map` denial cache with an atomic key counter (`storeDenial` / `evictCacheEntry`); no request coalescing; cache sweeper goroutine every 10s (`StartCacheSweeper`).
+- **Sidecar**: `sync.Map` denial cache with an atomic key counter (`storeDenial` / `evictCacheEntry`); no request coalescing; cache sweeper goroutine every 500ms (`StartCacheSweeper`).
 - **Limiter**: Stateless HTTP handlers; Redis Lua serializes per-key mutations.
 - **Audit**: Optional async worker pool + bounded queue; full queue → drop + metric (`audit/store.go`).
 - **Override cache**: `sync.Map` + generation stamp; admin write increments `config:generation`; a background goroutine polls it every 1 s.

@@ -1,4 +1,4 @@
-﻿# Distributed Rate Limiter — Documentation Portal
+# Distributed Rate Limiter — Documentation Portal
 
 Production-oriented Go rate limiting platform: central limiter + Redis Lua + optional sidecar proxy.
 
@@ -105,12 +105,14 @@ Quota enforcement is **Redis-authoritative** and **Lua-atomic**. The sidecar den
 | Testing | [testing/test-strategy.md](testing/test-strategy.md) · [quality-management.md](testing/quality-management.md) · [blackbox-whitebox.md](testing/blackbox-whitebox.md) · [exploratory-charters.md](testing/exploratory-charters.md) |
 | Benchmarks | [benchmarks/](benchmarks/) |
 | CI | [ci/continuous-integration.md](ci/continuous-integration.md) |
-| Open audit findings (agent brief) | [audit/open-findings.md](audit/open-findings.md) — remaining: 6 Critical, 9 High, 0 Medium |
+| Open audit findings (agent brief) | [audit/open-findings.md](audit/open-findings.md) — remaining: 1 Critical, 0 High, 9 Medium (`C-02`–`C-06`, `H-01`–`H-12`, `N-01`–`N-07`, `N-13`, `N-18` resolved) |
 | Limitations | [limitations.md](limitations.md) |
 
 ---
 
 ## Verified headline numbers (localhost Docker, commit `a1de9ec`)
+
+> **Note:** Throughput numbers below were recorded at commit `a1de9ec` prior to removing `singleflight` (`C-04`) and the `fix/audit-must-fix` hardening pass; concurrency correctness invariants are enforced by the current `-race` unit/integration tests.
 
 | Claim | Value | Evidence |
 |-------|-------|----------|

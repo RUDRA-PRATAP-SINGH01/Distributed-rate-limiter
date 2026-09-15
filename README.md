@@ -174,9 +174,12 @@ Authoritative source of truth for quota decisions. Sidecars call it over HTTP an
 | File | Purpose |
 |------|---------|
 | `main.go` | HTTP server, route wiring, graceful shutdown |
-| `config.go` | All env-driven configuration with strict-mode validation |
-| `limiter.go` | `RateLimiter` interface that algorithms implement |
-| `admin_api.go` | Runtime override CRUD on port 8082 |
+| `check_handlers.go` | `/check` and `/check_hierarchical` handlers, route-key normalization |
+| `config.go` | All env-driven configuration with security and strict-mode validation |
+| `limiter.go` | `RateLimiter` / `LimitsLimiter` interfaces that algorithms implement |
+| `circuit.go` | In-process `LocalStore` Redis circuit guard |
+| `audit_record.go` | Async audit recording helper |
+| `admin_api.go` | Runtime override CRUD and admin server on port 8082 |
 | `ratelimit_http.go` | `Retry-After`, `X-RateLimit-*` header logic |
 
 **HTTP endpoints:**
@@ -232,14 +235,14 @@ sequenceDiagram
     participant R as Redis
     participant B as Backend
 
-    C->>S: GET /check?user_id=alice
+    C->>S: GET /api/orders (X-User-ID: alice)
     S->>S: Resolve user identity
     S->>S: Check denial cache (miss)
-    S->>L: GET /check (X-User-ID: alice)
+    S->>L: GET /check (X-User-ID, X-Internal-API-Key)
     L->>R: EVAL sliding_window.lua
     R-->>L: allowed=1, remaining=9
     L-->>S: 200 OK + rate limit headers
-    S->>S: Store in cache
+    Note over S: Allows are never cached
     S->>B: Reverse proxy request
     B-->>S: 200 OK
     S-->>C: 200 + X-RateLimit-Limit/Remaining
@@ -254,9 +257,9 @@ sequenceDiagram
     participant L as Limiter
     participant R as Redis
 
-    C->>S: GET /check?user_id=alice
+    C->>S: GET /api/orders (X-User-ID: alice)
     S->>S: Check denial cache (miss)
-    S->>L: GET /check
+    S->>L: GET /check (X-User-ID, X-Internal-API-Key)
     L->>R: EVAL sliding_window.lua
     R-->>L: allowed=0, remaining=0
     L-->>S: 429 + Retry-After
@@ -274,8 +277,8 @@ sequenceDiagram
     participant S as Sidecar
     participant L as Limiter
 
-    C->>S: GET /check?user_id=alice
-    S->>L: GET /check
+    C->>S: GET /api/orders (X-User-ID: alice)
+    S->>L: GET /check (X-User-ID, X-Internal-API-Key)
     L-->>S: Connection refused or timeout
 
     alt FAIL_OPEN is false (default)
@@ -339,12 +342,12 @@ The entire read-refill-check-write cycle runs inside a Lua script.
 
 ```mermaid
 flowchart TD
-    A["Request arrives"] --> B["HMGET tokens, last_refill"]
-    B --> C["Calculate refill: tokens + elapsed * rate"]
-    C --> D{"tokens >= 1?"}
-    D -->|yes| E["Decrement token, HMSET new state"]
-    E --> F["Return allowed=1"]
-    D -->|no| G["Return allowed=0"]
+    A["Request arrives"] --> B["Redis TIME + HMGET tokens, last_refill (rate:flat:user)"]
+    B --> C["Calculate refill: min(capacity, tokens + elapsed * rate)"]
+    C --> D{"floor(tokens) >= 1?"}
+    D -->|yes| E["Decrement token, HMSET + EXPIRE (dynamic TTL)"]
+    E --> F["Return allowed=1, remaining"]
+    D -->|no| G["HMSET refilled state + EXPIRE, return allowed=0"]
 ```
 
 Use for smooth refill: "10 tokens, refill 1 per second." Allows bursts up to capacity, then steady rate.
@@ -466,13 +469,13 @@ flowchart LR
 
     subgraph sidecar["Sidecar"]
         IDEM["Idempotency Middleware"]
-        RL["Rate Limit Check"]
-        PX["Reverse Proxy"]
+        RL["Limiter Check"]
+        PX["Reverse Proxy / Router"]
     end
 
     subgraph state["Redis"]
-        IDK["idem:scope:key"]
-        RATE["rate:user"]
+        IDK["idem:{scope}:meta:{key}<br/>idem:{scope}:body:{key}"]
+        RATE["rate:flat:{user} / rate:*"]
     end
 
     subgraph upstream["Upstream"]
@@ -481,8 +484,9 @@ flowchart LR
 
     C --> IDEM
     IDEM -->|claim.lua| IDK
-    IDEM -->|new request| RL
-    RL --> RATE
+    IDEM -->|new claim| RL
+    RL -->|Limiter /check| RATE
+    IDEM -->|429/503 pre-upstream: release.lua| IDK
     IDEM -->|allowed| PX
     PX --> API
     IDEM -->|replay| C
@@ -495,12 +499,16 @@ The backend stays unchanged. Any sidecar in the fleet shares the same Redis idem
 ```mermaid
 stateDiagram-v2
     [*] --> Missing
-    Missing --> Processing : Key not in Redis / SET claim
-    Processing --> Completed : Upstream OK + store response
-    Processing --> Failed : Upstream or routing error
+    Missing --> Processing : claim.lua new claim
+    Missing --> HashMismatch : Reused key, different payload (422)
+    Processing --> Completed : Upstream < 500 (except 408/425) + complete.lua
+    Processing --> Failed : Upstream 5xx/408/425 or routing error + fail.lua
+    Processing --> Missing : release.lua on pre-upstream 429/503
     Processing --> InProgress409 : Concurrent duplicate
     Processing --> Expired : Lock TTL elapsed
-    Expired --> Processing : Reclaim lease
+    Failed --> Failed : Replay during lock TTL
+    Failed --> Expired : Lock TTL elapsed
+    Expired --> Processing : Reclaim lease with new fence
     Completed --> Completed : Replay cached response
     InProgress409 --> Completed : First request finishes
 ```
@@ -548,14 +556,14 @@ Worker B completes      → accepted
 ### Redis Schema
 
 ```
-idem:{scope}:{key}        # HASH — status, hash, headers, metadata
-idem:body:{scope}:{key}   # STRING — response body when > 64 KB
+idem:{scope}:meta:{key}   # HASH — status, hash, headers, metadata
+idem:{scope}:body:{key}   # STRING — response body when > 64 KB
 scope = SHA256(tenant|user)[:32]
 ```
 
 | Field | Description |
 |-------|-------------|
-| `status` | `processing` \| `completed` |
+| `status` | `processing` \| `completed` \| `failed` |
 | `request_hash` | Fingerprint of method + path + body |
 | `http_status` | Cached response code |
 | `resp_headers` | JSON (whitelisted headers only) |
@@ -632,15 +640,16 @@ See [docs/architecture/idempotency-architecture.md](docs/architecture/idempotenc
 
 ## Distributed Circuit Breaker
 
-Three-state circuit breaker protecting Redis, the central limiter, and payment gateways. State shared in Redis so all instances see the same health picture.
+Three-state circuit breaker protecting Redis, the central limiter, and payment gateways. The limiter's `redis` breaker uses an in-process **`LocalStore`** (so it stays trippable and readable when Redis is unreachable); sidecar breakers (`central-limiter`, `gateway-*`) share state in Redis (`cb:{target}`, 24h idle TTL).
 
 ```mermaid
 stateDiagram-v2
     [*] --> Closed
     Closed --> Open : Failure threshold or latency spike
-    Open --> HalfOpen : Cooldown elapsed / probe
+    Open --> HalfOpen : Cooldown elapsed (next Allow)
     HalfOpen --> Closed : Enough probe successes
-    HalfOpen --> Open : Any probe failure
+    HalfOpen --> HalfOpen : Probe budget full (reject excess)
+    HalfOpen --> Open : Probe failure or half-open cooldown expired
     Open --> Closed : Manual admin reset
 ```
 
@@ -650,7 +659,7 @@ stateDiagram-v2
 |-------|---------|----------|
 | **Closed** | Normal | Track failure rate, timeouts, latency EMA |
 | **Open** | Blocked | Fast-fail; no upstream/Redis calls |
-| **Half-Open** | Probe only | Limited requests test recovery |
+| **Half-Open** | Probe only | Up to `CB_HALF_OPEN_MAX_PROBES` concurrent probes; excess requests are rejected without reopening until probes record or the cooldown deadline expires |
 
 ### Trip Conditions (Closed → Open)
 
@@ -664,14 +673,14 @@ Any of:
 ### Recovery (Open → Half-Open → Closed)
 
 1. After `CB_OPEN_COOLDOWN_MS`, the next `Allow()` transitions to **half-open**
-2. Up to `CB_HALF_OPEN_MAX_PROBES` probe requests permitted
+2. Up to `CB_HALF_OPEN_MAX_PROBES` concurrent probe requests are permitted; excess calls are rejected while keeping `half_open`
 3. `CB_HALF_OPEN_SUCCESS_REQUIRED` successes → **closed**
-4. Any probe failure → **open** again
+4. Any probe failure (or half-open cooldown expiry without recovery) → **open** again
 
-### Redis Schema
+### Storage Schema (`LocalStore` + Redis `cb:{target}`)
 
 ```
-cb:{target}                    HASH
+cb:{target}                    HASH (Redis for sidecar targets, 86400s idle TTL) / LocalStore (limiter → redis)
   state                        closed | open | half_open
   success_count, failure_count, timeout_count, latency_spike_count
   total_count, consecutive_failures
@@ -681,15 +690,15 @@ cb:{target}                    HASH
   updated_at
 ```
 
-**Targets:** `redis` (limiter→Redis), `central-limiter` (sidecar→limiter), `gateway-a|b|c` (routing)
+**Targets:** `redis` (limiter→Redis, `LocalStore`), `central-limiter` (sidecar→limiter, Redis), `gateway-a|b|c` (routing, Redis)
 
 ### Integration Points
 
-| Component | Target | When |
-|-----------|--------|------|
-| Limiter `/check` | `redis` | Before/after Redis Lua |
-| Sidecar | `central-limiter` | Before/after limiter HTTP |
-| Gateway router | `gateway-{id}` | Before/after upstream call |
+| Component | Target | Store | When |
+|-----------|--------|-------|------|
+| Limiter `/check*` | `redis` | In-process `LocalStore` | Before/after Redis Lua |
+| Sidecar | `central-limiter` | Redis (`cb:central-limiter`) | Before/after limiter HTTP |
+| Gateway router | `gateway-{id}` | Redis (`cb:gateway-{id}`) | Before/after upstream call |
 
 ### Environment Variables
 
@@ -736,7 +745,8 @@ curl -X DELETE -H "X-API-Key: $ADMIN_API_KEY" http://localhost:8082/admin/circui
 
 | Choice | Benefit | Cost |
 |--------|---------|------|
-| **Redis-backed state** | Consistent across fleet | Extra Redis round-trip per Allow/Record |
+| **Redis-backed state (sidecar targets)** | Consistent across fleet | Extra Redis round-trip per Allow/Record |
+| **In-process `LocalStore` (`redis` target)** | Breaker stays trippable and readable during Redis outages | Per-limiter-replica state |
 | **Lua atomicity** | No race on transitions | Script maintenance |
 | **Half-open probes** | Gradual recovery | Brief risk window on flaky deps |
 | **Fail-closed default** | Outage does not amplify traffic | Set `CIRCUIT_FAIL_OPEN=true` only for dev |
@@ -866,11 +876,11 @@ Immutable log of every rate-limit decision for compliance, debugging, and replay
 ### Redis Schema
 
 ```
-audit:event:{id}           HASH — full event payload
-audit:idx:ts               ZSET — global time index
-audit:idx:tenant:{tenant}  ZSET — per-tenant index
-audit:idx:user:{user}      ZSET — per-user index
-audit:idx:req:{request_id} STRING — latest event for request
+audit:{audit}:event:{id}           HASH — full event payload
+audit:{audit}:idx:ts               ZSET — global time index
+audit:{audit}:idx:tenant:{tenant}  ZSET — per-tenant index
+audit:{audit}:idx:user:{user}      ZSET — per-user index (capped at 1000)
+audit:{audit}:idx:req:{request_id} STRING — latest event for request
 ```
 
 Retention: `AUDIT_RETENTION_HOURS` (default 168h) + `AUDIT_MAX_EVENTS` cap with Lua trim.
@@ -927,6 +937,7 @@ flowchart TB
         RQ["Incoming Payment"]
         SEL["Score + Weighted Pick"]
         FO["Failover Chain"]
+        REC["Record Outcome & CB"]
     end
 
     subgraph redis["Redis"]
@@ -948,9 +959,10 @@ flowchart TB
     SEL -->|primary| A
     FO -->|on 5xx| B
     FO -->|on 5xx| C
-    A --> redis
-    B --> redis
-    C --> redis
+    A -->|response| REC
+    B -->|response| REC
+    C -->|response| REC
+    REC -->|record_outcome.lua| redis
 ```
 
 ### Routing Algorithm
@@ -1041,11 +1053,11 @@ sequenceDiagram
     participant S as Override Cache
 
     OP->>ADM: POST /admin/limits/user/acme%7Calice {"capacity": 20}
-    ADM->>R: HSET config:user:acme|alice
-    ADM-->>OP: 201 Created
+    ADM->>R: PIPELINE HSET config:user:acme|alice + INCR config:generation
+    ADM-->>OP: 204 No Content
 
-    Note over L: Next hierarchical check for alice
-    L->>S: Check local cache (miss or expired)
+    Note over L,S: Background poll (1 s) detects new generation & clears cache
+    L->>S: Check local cache (miss or invalidated)
     S->>R: HGETALL config:user:acme|alice
     R-->>S: capacity=20, refill_rate=2
     S->>L: Effective limits merged with defaults
@@ -1091,8 +1103,8 @@ sequenceDiagram
     participant R as Redis
 
     OP->>ADM: GET /admin/idempotency?user=alice&key=pay-001
-    ADM->>ADM: scope = SHA256(tenant|user)
-    ADM->>R: HGETALL idem:scope:key
+    ADM->>ADM: scope = SHA256(tenant|user)[:32]
+    ADM->>R: HGETALL idem:{scope}:meta:pay-001
     R-->>ADM: status, hash, ttl, body preview
     ADM-->>OP: JSON record + lock_remaining_ms
 ```
@@ -1202,7 +1214,7 @@ Prometheus config: `deploy/prometheus/prometheus.yml`
 ```bash
 # Limiter health (checks Redis connectivity)
 curl http://localhost:8080/health
-# {"status":"healthy"} or 503 {"status":"unhealthy"}
+# {"status":"healthy","redis":{...}} or 503 {"status":"unhealthy","redis":{...}}
 
 # Sidecar health (checks limiter reachability)
 curl http://localhost:9090/health
@@ -1221,37 +1233,38 @@ flowchart TB
     end
 
     subgraph sidecar["rate-sidecar"]
-        S1["GET / (http.request)"]
+        S1["HTTP handler (otelhttp)"]
+        S5["sidecar.idempotency"]
         S2["sidecar.rate_limit_check"]
         S3["sidecar.upstream_proxy"]
         S4["idempotency.claim"]
     end
 
     subgraph limiter["rate-limiter"]
-        L1["GET /check (http.request)"]
+        L1["GET /check (otelhttp)"]
         L2["limiter.check"]
     end
 
     subgraph redis["Redis"]
-        R1["EVAL token_bucket.lua"]
+        R1["EVAL sliding_window.lua / token_bucket.lua"]
         R2["EVAL claim.lua"]
     end
 
     subgraph jaeger["Jaeger 16686"]
-        UI["Trace UI"]
+        UI["Trace UI (OTLP 4318)"]
     end
 
     C --> S1
+    S1 --> S5
+    S5 --> S4
+    S4 --> R2
     S1 --> S2
     S2 -->|W3C traceparent| L1
     L1 --> L2
     L2 --> R1
-    S1 --> S4
-    S4 --> R2
     S1 --> S3
-    S1 -->|OTLP 4318| UI
-    L1 -->|OTLP 4318| UI
-    R1 -->|OTLP 4318| UI
+    sidecar -->|OTLP 4318| UI
+    limiter -->|OTLP 4318| UI
 ```
 
 #### Trace Hierarchy (latency breakdown)
@@ -1314,7 +1327,7 @@ Docker Compose starts Jaeger (`:16686` UI, `:4318` OTLP). Default compose sets `
 
 ## Benchmark Suite
 
-Reproducible k6 benchmarks with raw artifacts under `benchmarks/results/`. **Full final report:** [docs/benchmarks/final-benchmark-report.md](docs/benchmarks/final-benchmark-report.md) (commit `a1de9ec`, 2026-07-10).
+Reproducible k6 benchmarks with raw artifacts under `benchmarks/results/`. **Full final report:** [docs/benchmarks/final-benchmark-report.md](docs/benchmarks/final-benchmark-report.md) (commit `a1de9ec`, 2026-07-10 — recorded prior to `singleflight` removal in `C-04` and `fix/audit-must-fix` hardening).
 
 ### Verified highlights (i9-14900HX, 32 GB, Docker Compose, sliding window default)
 
@@ -1436,11 +1449,13 @@ Every design decision in this project has a cost. Here is an honest accounting.
 ├── deploy/
 │   ├── prometheus/          Prometheus scrape config
 │   ├── grafana/             Provisioned dashboards and datasources
-│   └── redis/               Redis + Sentinel configs for HA profile
+│   ├── redis/               Redis + Sentinel configs for HA profile
+│   └── terraform/           AWS ECS free-tier deployment (Terraform + PowerShell)
 │
 ├── docs/                    Engineering knowledge base (start at docs/README.md)
 │   ├── architecture/        Subsystem design (limiter, sidecar, Redis, CB, …)
 │   ├── algorithms/          Token bucket, sliding window, hierarchical
+│   ├── audit/               Open production-readiness findings register
 │   ├── correctness/         Distributed invariants and multi-replica proof
 │   ├── observability/       Metrics, tracing, logging, Grafana, health
 │   ├── failure-modes/       Outage and recovery behavior
