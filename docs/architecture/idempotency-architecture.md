@@ -22,7 +22,7 @@ stateDiagram-v2
   Failed --> [*] : TTL expiry
 ```
 
-### Redis record (`idem:{scope}:{key}`)
+### Redis record (`idem:{scope}:meta:{key}`)
 
 | Field | Purpose |
 |-------|---------|
@@ -32,7 +32,7 @@ stateDiagram-v2
 | `lock_until` | Processing lease (`IDEMPOTENCY_LOCK_TTL_MS`) |
 | `http_status`, `resp_headers`, `resp_body` / `body_ref` | Cached response |
 
-Large bodies: `idem:body:{scope}:{key}` STRING when > inline threshold (default 64 KiB).
+Large bodies: `idem:{scope}:body:{key}` STRING when > inline threshold (default 64 KiB). Both keys share the `{scope}` hash tag for Redis Cluster slot co-location (`N-02`).
 
 Oversized bodies (> `IDEMPOTENCY_MAX_BODY_BYTES`, default 1 MiB): `ResponseCapturer` stops buffering at the limit and streams the rest to the client; `complete.lua` / `fail.lua` store status + headers with `body_ref=omitted` and no body. Replays carry `X-Idempotency-Body-Omitted: true` and an empty body; upstream is not called again.
 
@@ -136,7 +136,7 @@ The script sent an invalid idempotency key format — **422 validation failures*
 | 200 (upstream executed) | **1** |
 | 409 (in-progress / lost race) | **39** |
 
-Evidence: `benchmarks/testing/concurrency-and-race-testing.md`, RUNTIME-PROVEN.
+Evidence: `docs/testing/concurrency-and-race-testing.md`, RUNTIME-PROVEN.
 
 Unit: `TestClaimSingleWinnerUnderConcurrency` — 1 claim, 99 in_progress (TEST-PROVEN).
 

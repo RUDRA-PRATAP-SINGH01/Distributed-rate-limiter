@@ -1,4 +1,4 @@
-﻿# Routing Architecture
+# Routing Architecture
 
 Intelligent routing is an optional layer in the sidecar (`ENABLE_ROUTING=true`). Multiple upstream **gateways** register; passive **health probes** and request **outcomes** update Redis metrics; primary selection uses **weighted random** on computed score; on failure, **failover ordering** applies.
 
@@ -34,7 +34,7 @@ flowchart TB
 | `route:gw:{id}` | `id`, `url`, `weight`, `enabled`, `health_score`, `latency_ema_ms`, `success_count`, `error_count`, `total_requests`, `updated_at` |
 | `route:index` | SET of gateway IDs |
 
-Startup: `Router.Seed()` registers gateways from static config (`cmd/sidecar` env `GATEWAYS_JSON` / config).
+Startup: `Router.Seed()` registers gateways from static config (`cmd/sidecar` env `GATEWAYS`, e.g. `id|url|weight,...`, validated by `urlguard.go`).
 
 Admin: `:8082` routing endpoints — weight update, enable/disable, circuit reset.
 
@@ -145,4 +145,4 @@ Rate limit check still goes through the central limiter (routing upstream pick i
 | `internal/routing/selector.go` | Weighted pick |
 | `internal/routing/scorer.go` | Score formula |
 | `internal/routing/lua/record_outcome.lua` | Atomic metrics |
-| `internal/routing/router.go` | Weighted selection |
+| `internal/routing/urlguard.go` | Gateway SSRF guard + dial/redirect checks |

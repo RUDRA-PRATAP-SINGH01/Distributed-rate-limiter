@@ -1,4 +1,4 @@
-﻿# Sidecar Architecture
+# Sidecar Architecture
 
 ## Purpose
 
@@ -20,7 +20,7 @@ flowchart TB
         subgraph Optimizations["Process-local optimizations"]
             CK[cacheKey tenant|user|path]
             DC[sync.Map denial cache]
-            SW[Cache sweeper goroutine 10s]
+            SW[Cache sweeper goroutine 500ms]
         end
 
         subgraph Optional["Optional layers"]
@@ -31,7 +31,6 @@ flowchart TB
 
         SH --> CK
         SH --> DC
-        SH --> SF
         SH --> IDEM
         SH --> RT
         SH --> LCB
@@ -81,7 +80,7 @@ Package comment (`cmd/sidecar/main.go` lines 6–7): denials briefly cacheable t
 | Entry expired | `evictCacheEntry` (`CompareAndDelete`; decrements `cacheSize` only if it removed the entry), treat as miss |
 | Limiter denies | `storeDenial` with `ExpiresAt = now + ttl`; `cacheSize` grows only for a new key, and a new key is refused once the cap (10,000) is reached |
 
-Default TTL: **30ms** (`CACHE_TTL_MS` env). Sweeper: every **10s** expired entries removed (`StartCacheSweeper` → `sweepExpiredDenials` → `evictCacheEntry`). `cacheSize` therefore always equals the number of keys in the map and never goes negative.
+Default TTL: **30ms** (`CACHE_TTL_MS` env). Sweeper: every **500ms** expired entries removed (`StartCacheSweeper` → `sweepExpiredDenials` → `evictCacheEntry`). `cacheSize` therefore always equals the number of keys in the map and never goes negative.
 
 ### Cache key
 
@@ -173,7 +172,7 @@ Sidecar **does not** fail startup if limiter later unhealthy — runtime `/healt
 | Flat | `{RATE_LIMITER_URL}/check` |
 | Hierarchical | `{RATE_LIMITER_URL}/check_hierarchical?endpoint={url.Path}` |
 
-Headers forwarded: `X-User-ID`, `X-Tenant-ID` (if present), `X-API-Key` (internal).
+Headers forwarded: `X-User-ID`, `X-Tenant-ID` (defaults to `default`), `X-Internal-API-Key` (when configured).
 
 ## Correctness Invariants
 
@@ -236,7 +235,7 @@ Metrics: `/metrics` on sidecar; optional `METRICS_REQUIRE_AUTH`. Health/metrics 
 | Cache isolation per user | TEST-PROVEN | `TestSidecar_CacheIsolation` |
 | Sweeper removes expired entries | TEST-PROVEN | `TestSidecar_CacheSweeper` |
 | Health 503 when limiter down | TEST-PROVEN | `cmd/sidecar/health_test.go` |
-| Default port 9090 | SOURCE-PROVEN | `main.go` lines 784–787 |
+| Default port 9090 | SOURCE-PROVEN | `cmd/sidecar/main.go` `main()` |
 | HTTP client 1500ms timeout | SOURCE-PROVEN | `limiter_http.go` default |
 | sidecar-b maps 9092 not 9091 | SOURCE-PROVEN | `docker-compose.scale.yml` |
 

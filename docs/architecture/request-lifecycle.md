@@ -49,10 +49,9 @@ sequenceDiagram
     S->>S: pathAllowed, ResolveUserID
     S->>Cache: Load(cacheKey)
     Cache-->>S: miss or expired
-    S->>L: checkRateLimit: GET /check (X-User-ID, INTERNAL_API_KEY)
-    L->>CB: Allow(redis)
-    CB->>R: allow.lua EVAL
-    R-->>CB: allowed
+    S->>L: checkRateLimit: GET /check (X-User-ID, X-Internal-API-Key)
+    L->>CB: Allow(redis) — LocalStore
+    CB-->>L: allowed
     L->>R: quota Lua EVAL
     R-->>L: allowed, remaining
     L-->>S: 200 JSON allowed:true (allows are not cached)
@@ -139,7 +138,7 @@ sequenceDiagram
 
     C->>S: GET /api/login (X-User-ID, X-Tenant-ID)
     S->>L: GET /check_hierarchical?endpoint=/api/login
-    Note over S,L: Headers: X-User-ID, X-Tenant-ID, INTERNAL_API_KEY
+    Note over S,L: Headers: X-User-ID, X-Tenant-ID, X-Internal-API-Key
     L->>L: Build keys global, tenant, user, endpoint
     L->>O: effectiveHierarchicalLimits (local cache)
     O-->>R: HGETALL per level on cache miss only
@@ -160,20 +159,20 @@ sequenceDiagram
     participant C as Client
     participant S as Sidecar :9090
     participant L as Limiter :8080
-    participant CB as cb:redis
+    participant CB as cb:redis (LocalStore)
     participant R as Redis
 
     C->>S: GET /api/data
     S->>L: GET /check
     L->>CB: Allow(redis)
-    CB->>R: allow.lua
-    R-->>CB: error / open circuit
-    alt circuit closed path with Lua error
+    alt circuit closed or half-open
+        CB-->>L: allowed
         L->>R: quota Lua
         R-->>L: connection error
         L->>CB: Record(failure)
         L-->>S: 503 Rate limiter unavailable
     else circuit open
+        CB-->>L: rejected (open)
         L-->>S: 503 circuit_state: open
     end
     alt FAIL_OPEN=false default
@@ -213,12 +212,12 @@ Sidecar limiter HTTP timeouts: `SIDECAR_LIMITER_HTTP_TIMEOUT_MS` default 1500ms 
 | Lifecycle stage | Mutable state | Owner |
 |---------------|---------------|-------|
 | Identity resolution | None (derived from headers/query) | Sidecar |
-| Idempotency claim | `idem:*` Redis keys | Sidecar + Redis Lua |
+| Idempotency claim | `idem:{scope}:meta:*`, `idem:{scope}:body:*` | Sidecar + Redis Lua |
 | Denial cache entry | `sync.Map` entry | Sidecar process |
-| Quota mutation | `rate:*` / `sw:*` | Limiter Lua |
-| Circuit samples | `cb:redis`, `cb:central-limiter` | Redis Lua |
-| Audit event | `audit:event:{uuid}` | Limiter async workers |
-| Upstream response (idempotent) | Idempotency completed record | Sidecar + Redis |
+| Quota mutation | `rate:flat:*`, `rate:*`, `sw:*` | Limiter Lua |
+| Circuit samples | `cb:redis` (`LocalStore`), `cb:central-limiter` (Redis Lua) | Limiter in-process / Sidecar + Redis |
+| Audit event | `audit:{audit}:event:{uuid}` | Limiter async workers |
+| Upstream response (idempotent) | Idempotency completed/failed record | Sidecar + Redis |
 
 ## Implementation Evidence
 
@@ -226,10 +225,10 @@ Sidecar limiter HTTP timeouts: `SIDECAR_LIMITER_HTTP_TIMEOUT_MS` default 1500ms 
 |---------------|----------------|
 | `cmd/sidecar/main.go` — `ServeHTTP` | Entry routing idempotent vs normal |
 | `cmd/sidecar/main.go` — `serveNormal` | Cache → per-request limiter call → forward/deny |
-| `cmd/sidecar/main.go` — `serveIdempotent` | Claim → check → forward/complete/fail |
+| `cmd/sidecar/main.go` — `serveIdempotent` | Claim → check → forward/complete/fail/release |
 | `cmd/sidecar/main.go` — `checkRateLimit` | Limiter HTTP, circuit record, header parse |
-| `cmd/limiter/main.go` — `/check` handler | Circuit, `limiterInstance.Allow`, audit |
-| `cmd/limiter/main.go` — `/check_hierarchical` | Override merge, `hierarchicalLimiter.AllowWithParams` |
+| `cmd/limiter/check_handlers.go` — `checkHandler` | Circuit, `limiterInstance.Allow`, audit |
+| `cmd/limiter/check_handlers.go` — `hierarchicalCheckHandler` | Override merge, `hierarchicalLimiter.AllowWithParams` |
 | `cmd/limiter/circuit.go` — `checkRedisCircuit` | Fail-closed 503 with `circuit_state` |
 | `internal/idempotency/store.go` | Claim/Complete/Fail Redis semantics |
 | `cmd/sidecar/limiter_http.go` — `LimiterHTTPConfig` | Outbound timeout bounds |
