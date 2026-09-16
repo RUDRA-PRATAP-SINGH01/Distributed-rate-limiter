@@ -386,3 +386,22 @@ func TestShutdown_HighContentionRaceStress(t *testing.T) {
 		}
 	}
 }
+
+// Async with zero workers has no queue, so Record must write inline rather than
+// silently dropping the event.
+func TestRecord_AsyncZeroWorkersWritesInline(t *testing.T) {
+	store, _, rdb := newAsyncStore(t, 0, 4)
+	defer rdb.Close()
+
+	ctx := context.Background()
+	if _, err := store.Record(ctx, sampleInput(0)); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	stats, err := store.Stats(ctx)
+	if err != nil {
+		t.Fatalf("stats: %v", err)
+	}
+	if stats["events_indexed"] != 1 {
+		t.Fatalf("expected event persisted inline with zero workers, got %d", stats["events_indexed"])
+	}
+}

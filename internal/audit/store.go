@@ -69,7 +69,7 @@ func (s *Store) Record(ctx context.Context, in RecordInput) (Event, error) {
 	if !s.cfg.Enabled {
 		return Event{}, nil
 	}
-	if s.cfg.Async {
+	if s.cfg.Async && s.cfg.Workers > 0 {
 		s.ensureWorkers()
 
 		s.mu.Lock()
