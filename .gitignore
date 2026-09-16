@@ -10,12 +10,15 @@ benchmarks/idempotency/results/
 benchmarks/metrics/results/
 benchmarks/graphs/*.png
 
-benchmarks/results/**/raw/*-stream.json
-benchmarks/results/targeted-run.log
-
 # Large raw k6 benchmark streams
 benchmarks/results/**/raw/*-stream.json
 benchmarks/results/targeted-run.log
+
+# Generated test coverage and local logs
+/coverage
+/coverage.out
+/sidecar-coverage
+/activity-log.txt
 
 # Terraform
 **/.terraform/*

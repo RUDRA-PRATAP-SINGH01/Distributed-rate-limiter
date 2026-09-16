@@ -62,7 +62,6 @@ sum(rate(rate_limiter_requests_total[1m])) by (allowed)
 ```
 deploy/grafana/
 ├── dashboards/
-│   ├── distributed-rate-limiter.json
 │   └── rate_limiter_dashboard.json
 └── provisioning/
     ├── dashboards/dashboard.yml
@@ -75,7 +74,7 @@ Provisioning mounts dashboards from `/var/lib/grafana/dashboards` into folder **
 
 ## Dashboard UID
 
-Both JSON files declare the same UID:
+The dashboard JSON declares this UID:
 
 ```json
 "uid": "dist-rate-limiter-dashboard"
@@ -85,9 +84,9 @@ Panels include **System Overview**, request rates, Redis latency, circuit breake
 
 ---
 
-## Duplicate JSON note
+## Single dashboard file
 
-`distributed-rate-limiter.json` and `rate_limiter_dashboard.json` are kept in sync. Grafana imports by UID — one logical dashboard at runtime. Prefer editing both (or treating `rate_limiter_dashboard.json` as canonical) to avoid drift.
+`rate_limiter_dashboard.json` is the only dashboard JSON; Grafana provisions every file in the folder, so a second copy with the same UID would only drift.
 
 ---
 
