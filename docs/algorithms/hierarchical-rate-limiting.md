@@ -89,7 +89,7 @@ Return `{allowed, remaining}`.
 **Override merge** (`effectiveHierarchicalLimits`):
 
 1. Read each level from the local override cache (hits and misses are cached; a background poll of `config:generation` every 1 s invalidates it, so a warm check makes no override round trip).
-2. Merge `config:global:default`, `config:tenant:{id}`, `config:user:{tenant|user}`, `config:endpoint:{tenant|path}` over env defaults.
+2. Merge `config:global:default`, `config:tenant:{id}`, `config:user:{tenant|user}`, `config:endpoint:{tenant|route}` over env defaults.
 3. Pass merged capacities/rates as ARGV into Lua. The 429 `Retry-After` (`retryAfterForHierarchical`) uses the same merged refill rates, so an override that slows a level also lengthens the hint.
 
 ## Tradeoffs

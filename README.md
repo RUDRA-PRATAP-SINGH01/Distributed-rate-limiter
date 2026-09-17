@@ -368,7 +368,7 @@ flowchart TD
     REQ["Incoming Request"] --> G["Global Bucket (rate:global)"]
     G -->|pass| T["Tenant Bucket (rate:tenant:acme)"]
     T -->|pass| U["User Bucket (rate:user:acme#124;alice)"]
-    U -->|pass| E["Endpoint Bucket (rate:endpoint:acme#124;/api/export)"]
+    U -->|pass| E["Endpoint Bucket (rate:endpoint:acme#124;/api)"]
     E -->|pass| OK["ALLOWED"]
     G -->|fail| DENY["DENIED 429"]
     T -->|fail| DENY
@@ -1062,7 +1062,7 @@ sequenceDiagram
 | Global | `/admin/limits/global/default` | Platform-wide cap change |
 | Tenant | `/admin/limits/tenant/{id}` | Bump quota for customer "acme" |
 | User | `/admin/limits/user/{tenant\|user}` | Unblock one tenant's user (`default\|<user>` also drives flat `/check`, for that user ID in every tenant) |
-| Endpoint | `/admin/limits/endpoint/{tenant\|path}` | Restrict expensive endpoint |
+| Endpoint | `/admin/limits/endpoint/{tenant\|route}` | Restrict expensive endpoint (route key such as `/api`) |
 
 Override reads use a generation-validated local cache that also caches "no override" (`config:generation` increments on every admin write/delete; each limiter polls it every 1 s in the background and drops stale entries), so a warm hierarchical check makes no override round trip to Redis. `OVERRIDE_CACHE_TTL_MS` (default 5000) bounds Redis read amplification for unchanged generations — a write is visible on the **next hierarchical check** on the replica that took it and within 1 s on the others, not after TTL expiry.
 

@@ -12,7 +12,7 @@ flowchart TB
   MERGE --> L0["L0: global — rate:global"]
   MERGE --> L1["L1: tenant — rate:tenant:{tenantID}"]
   MERGE --> L2["L2: user — rate:user:{tenant}#124;{userID}"]
-  MERGE --> L3["L3: endpoint — rate:endpoint:{tenant}#124;{path}"]
+  MERGE --> L3["L3: endpoint — rate:endpoint:{tenant}#124;{route}"]
   L0 & L1 & L2 & L3 --> LUA["hierarchical.lua — single EVALSHA"]
   LUA -->|allowed=1| OK[200 + remaining]
   LUA -->|allowed=0| DENY[429]
@@ -48,7 +48,7 @@ The same user ID in two tenants does **not** share a user bucket, and two tenant
 
 **Override upgrade note:** user overrides moved from `config:user:{userID}` (applied to that user in every tenant) to `config:user:{tenantID}|{userID}`. Old keys are **not migrated**, and every `config:user:*` key written before the upgrade is legacy. A key with no `|` after `config:user:` is never read again. A legacy key whose user ID contains `|` is **not** ignored: `config:user:auth0|abc` (written by `POST /admin/limits/user/auth0%7Cabc` before the upgrade) is the key the new code reads for tenant `auth0`, user `abc`, so it silently applies to the wrong tenant and no longer applies to `auth0|abc` anywhere. Before deploying, list every legacy key (`SCAN 0 MATCH config:user:* COUNT 1000`), re-apply each one for the tenants it should cover with the tenant-scoped route, then delete the old key. Deleting it is the only way to stop a `|` key applying to the wrong tenant. During a rolling deploy, old replicas read `config:user:<userID>` and new replicas read `config:user:<tenant>|<user>`, so the two groups enforce different user limits for the same request; do not create, change or delete user overrides until every replica runs the new version. `/admin/limits/user/<id>` without a `|` now returns `400`, so old scripts fail loudly instead of writing an override nothing reads.
 
-Admin path examples: `POST /admin/limits/user/acme%7Calice` (tenant `acme`, user `alice`; split on the first `|`, so `acme%7Cauth0%7Cabc` is user `auth0|abc`), `POST /admin/limits/user/default%7Calice` (requests without `X-Tenant-ID`, and flat `/check`), `POST /admin/limits/endpoint/default%7C%2Fapi`. The path after the prefix is the override ID verbatim, trailing slash included: `.../endpoint/acme%7C%2F` is the override for endpoint `/`, and an endpoint override must name a route key (`/api`, not `/api/v1/resource`).
+Admin path examples: `POST /admin/limits/user/acme%7Calice` (tenant `acme`, user `alice`; split on the first `|`, so `acme%7Cauth0%7Cabc` is user `auth0|abc`), `POST /admin/limits/user/default%7Calice` (requests without `X-Tenant-ID`, and flat `/check`), `POST /admin/limits/endpoint/default%7C%2Fapi`. The path after the prefix is the override ID verbatim, trailing slash included: `.../endpoint/acme%7C%2F` is the override for endpoint `/`, and an endpoint override must name a route key (`/api`, not `/api/v1/resource`); the admin API returns `400` for any other endpoint id. Endpoint overrides stored under a deeper path before the route-key change (`acme|/api/v1/resource`) no longer apply: re-apply them under the route key (`acme|/api`) or delete them.
 
 In sidecar hierarchical mode, the denial cache key is also scoped to `tenant + user + path` (`cmd/sidecar/main.go` — `cacheKey`).
 

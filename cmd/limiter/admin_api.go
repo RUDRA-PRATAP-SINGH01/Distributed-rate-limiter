@@ -115,6 +115,20 @@ func validateOverrideID(level, id string) error {
 			return err
 		}
 		return identity.ValidateUserID(userID)
+	case "endpoint":
+		tenantID, route, ok := strings.Cut(id, "|")
+		if !ok {
+			return errors.New(`endpoint override id must be "<tenant>|<route>" (for example "default|/api")`)
+		}
+		if err := identity.ValidateID("tenant id", tenantID); err != nil {
+			return err
+		}
+		// The limiter looks endpoints up by route key only, so a deeper path
+		// would be stored and never read.
+		if endpointRouteKey(route) != route {
+			return errors.New(`endpoint override must name a route key such as "/api"; deeper paths never match`)
+		}
+		return nil
 	case "tenant":
 		return identity.ValidateID("tenant id", id)
 	}

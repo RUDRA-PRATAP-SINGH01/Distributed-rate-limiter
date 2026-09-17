@@ -64,7 +64,7 @@ flowchart TB
 |-------|----------------|-------------------|-----------|
 | `token` (default) | `RedisAtomicTokenBucket` | `rate:{userID}` | Continuous refill + deduct |
 | `sliding` | `RedisSlidingWindow` | `sw:{userID}` | Sliding-window log (ZSET of request timestamps); no reset instant |
-| hierarchical (flag) | `HierarchicalLimiter` | `rate:global`, `rate:tenant:*`, `rate:user:{tenant}\|{user}`, `rate:endpoint:{tenant}\|{endpoint}` | All four must allow |
+| hierarchical (flag) | `HierarchicalLimiter` | `rate:global`, `rate:tenant:*`, `rate:user:{tenant}\|{user}`, `rate:endpoint:{tenant}\|{route}` | All four must allow |
 
 Default compose: `ALGORITHM=sliding`, `ENABLE_HIERARCHICAL=true` (`docker-compose.yml`).
 
@@ -83,7 +83,7 @@ Every request consumes quota. There is no caller-controlled bypass: the former `
 
 1. Identity + `tenantID` (header/query, default `default`) + `endpoint` query (default `default`)
 2. Redis circuit guard
-3. Keys (`hierarchicalKeys` in `cmd/limiter/check_handlers.go`): `rate:global`, `rate:tenant:{tenant}`, `rate:user:{tenant}|{user}`, `rate:endpoint:{tenant}|{endpoint}`. User and endpoint buckets are tenant-scoped; `|` is the separator because tenant IDs may contain `:` but never `|`.
+3. Keys (`hierarchicalKeys` in `cmd/limiter/check_handlers.go`): `rate:global`, `rate:tenant:{tenant}`, `rate:user:{tenant}|{user}`, `rate:endpoint:{tenant}|{route}`. User and endpoint buckets are tenant-scoped; `|` is the separator because tenant IDs may contain `:` but never `|`.
 4. `effectiveHierarchicalLimits` — env defaults + Redis overrides via `override.Store`
 5. `hierarchicalLimiter.AllowWithParams` — single `hierarchical.lua` EVAL
 6. `remaining` = tightest bucket; audit with `Handler: "hierarchical"`

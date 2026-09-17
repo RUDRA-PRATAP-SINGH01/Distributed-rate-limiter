@@ -153,6 +153,12 @@ func TestAdminAPI_InvalidOverrideIDRejected(t *testing.T) {
 		{"tenant", "t%7Cx"},       // '|' ends the tenant in keys; user IDs may contain it
 		{"user", "acme%7Calice/"}, // a trailing slash is part of the ID, not silently dropped
 		{"tenant", "acme/"},
+		{"endpoint", "alice"},                   // no tenant: endpoint overrides are "<tenant>|<route>"
+		{"endpoint", "acme%7C"},                 // empty route resolves to "/", not ""
+		{"endpoint", "acme%7C%2Fitems%2F42"},    // deep path: the limiter only looks up route keys
+		{"endpoint", "acme%7C%2Fapi%2Fv1"},      // deep path under a route
+		{"endpoint", "acme%7C%2Fitems%2F"},      // trailing slash makes it a deeper path
+		{"endpoint", "acme%7C%2Fitems%3Fx%3D1"}, // query text is not part of a route key
 	}
 	for _, tt := range tests {
 		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
