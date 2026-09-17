@@ -29,7 +29,7 @@ Authoritative list of what this system **does not** guarantee.
 
 | Limitation | Detail | Evidence |
 |------------|--------|----------|
-| Flat path: user level only | `/check` applies only the default-tenant user override (`config:user:default\|<user>`); global/tenant/endpoint overrides are hierarchical-only, and the sliding window ignores `refill_rate` | TEST-PROVEN |
+| Flat path: user level only | `/check` applies only the default-tenant user override (`config:user:default\|<user>`), and it applies to that user ID in every tenant because flat `/check` ignores `X-Tenant-ID` and its bucket `rate:flat:<user>` is not tenant-scoped; global/tenant/endpoint overrides are hierarchical-only, and the sliding window ignores `refill_rate` | TEST-PROVEN |
 | Generation refresh failure | If `GET config:generation` fails, local cache may remain until TTL (`OVERRIDE_CACHE_TTL_MS`) | SOURCE-PROVEN |
 | Not instant global | Cross-replica visibility after the **next successful** background `RefreshGeneration` (every 1 s) after admin write | TEST + RUNTIME |
 

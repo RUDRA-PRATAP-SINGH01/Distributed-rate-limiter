@@ -84,7 +84,7 @@ Trade-off: another replica's write can take up to one refresh interval (1 s) to 
 | Path | Overrides applied? |
 |------|-------------------|
 | `/check_hierarchical` | **Yes** — all four levels, `effectiveHierarchicalLimits`; `Retry-After` uses the merged refill rates |
-| Flat `/check` (token) | **User only** — `config:user:default|<user>` replaces `CAPACITY` and `REFILL_RATE` (`effectiveFlatLimits`); `X-RateLimit-Limit` and the fallback `Retry-After` follow it |
+| Flat `/check` (token) | **User only** — `config:user:default|<user>` replaces `CAPACITY` and `REFILL_RATE` (`effectiveFlatLimits`); `X-RateLimit-Limit` and the fallback `Retry-After` follow it. Flat `/check` ignores the tenant and its bucket `rate:flat:<user>` is shared across tenants, so this override applies to that user ID in every tenant |
 | Flat `/check` (sliding) | **User only** — the override capacity is the per-window limit; `refill_rate` is ignored and the window stays `WINDOW_SEC` |
 | Sidecar flat mode | Limiter side merge (as flat `/check`) |
 | Sidecar hierarchical mode | Limiter side merge |

@@ -1061,7 +1061,7 @@ sequenceDiagram
 |-------|------|---------|
 | Global | `/admin/limits/global/default` | Platform-wide cap change |
 | Tenant | `/admin/limits/tenant/{id}` | Bump quota for customer "acme" |
-| User | `/admin/limits/user/{tenant\|user}` | Unblock one tenant's user (`default\|<user>` also drives flat `/check`) |
+| User | `/admin/limits/user/{tenant\|user}` | Unblock one tenant's user (`default\|<user>` also drives flat `/check`, for that user ID in every tenant) |
 | Endpoint | `/admin/limits/endpoint/{tenant\|path}` | Restrict expensive endpoint |
 
 Override reads use a generation-validated local cache that also caches "no override" (`config:generation` increments on every admin write/delete; each limiter polls it every 1 s in the background and drops stale entries), so a warm hierarchical check makes no override round trip to Redis. `OVERRIDE_CACHE_TTL_MS` (default 5000) bounds Redis read amplification for unchanged generations — a write is visible on the **next hierarchical check** on the replica that took it and within 1 s on the others, not after TTL expiry.
