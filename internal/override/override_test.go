@@ -209,23 +209,18 @@ func TestOverrideMissIsCached(t *testing.T) {
 	}
 }
 
-// TestOverrideRefreshLoopPicksUpOtherReplicaWrites drives the background
-// refresh with a manual tick: replica B keeps its cached answer until a tick,
-// then sees A's write and A's delete.
+// TestOverrideRefreshLoopPicksUpOtherReplicaWrites runs refreshTick directly
+// so each step is synchronous: replica B keeps its cached answer until a
+// refresh, then sees A's write and A's delete. The background loop's wiring is
+// covered by TestOverrideStartGenerationRefreshStops.
 func TestOverrideRefreshLoopPicksUpOtherReplicaWrites(t *testing.T) {
 	storeA, storeB, mr := newTestStores(t)
 	defer mr.Close()
 	ctx := context.Background()
 	uid := "user-tick"
 
-	tick := make(chan time.Time)
-	stop := storeB.startRefreshLoop(tick)
-	defer stop()
-	// The loop receives a tick only between refreshes, so a second send
-	// returns only after the refresh for the first one has finished.
 	waitTick := func() {
-		tick <- time.Now()
-		tick <- time.Now()
+		storeB.refreshTick(ctx)
 	}
 	waitTick()
 
