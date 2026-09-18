@@ -104,4 +104,4 @@ Panels include **System Overview**, request rates, Redis latency, circuit breake
 
 Default compose: Grafana UI on port **3000**, Prometheus on **9091**, Jaeger on **16686** (see root `docker-compose.yml`).
 
-Import manually (non-compose): upload either JSON file; UID `dist-rate-limiter-dashboard` preserves deep links and provisioning references.
+Import manually (non-compose): upload `deploy/grafana/dashboards/rate_limiter_dashboard.json`; UID `dist-rate-limiter-dashboard` preserves deep links and provisioning references.

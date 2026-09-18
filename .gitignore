@@ -4,10 +4,7 @@ rate-limiter.exe
 __pycache__/
 *.pyc
 .git-rewrite/
-benchmarks/*/results/*.json
 benchmarks/*/results/
-benchmarks/idempotency/results/
-benchmarks/metrics/results/
 benchmarks/graphs/*.png
 
 # Large raw k6 benchmark streams
