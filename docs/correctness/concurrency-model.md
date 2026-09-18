@@ -71,7 +71,7 @@ result, err := script.Run(ctx, rdb, keys, args...)
 On cache miss (`serveNormal`):
 
 ```go
-result, err := s.checkRateLimit(ctx, r, userID)
+result, err := s.checkRateLimit(context.WithoutCancel(ctx), r, userID, tenantID)
 ```
 
 **Semantics:**

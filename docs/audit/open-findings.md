@@ -464,11 +464,10 @@ Copy-paste “free-tier AWS” is an internet-facing limiter with guessable keys
 
 ### N-12 — default reverse-proxy path has no `MaxBytesReader` (Medium, Resilience)
 
-**Files:** `cmd/sidecar/main.go` `forwardRequest` ~666–703. Routing branch uses `readRequestBody` + `http.MaxBytesReader` (`H-10`). Idempotent path uses `idempotency.ReadBody` with `MaxBodyBytes`. The **default** path is:
+**Files:** `cmd/sidecar/main.go` `forwardRequest` ~759–806 (`upstreamTarget` is validated once at startup by `parseUpstreamURL`). Routing branch uses `readRequestBody` + `http.MaxBytesReader` (`H-10`). Idempotent path uses `idempotency.ReadBody` with `MaxBodyBytes`. The **default** path is:
 
 ```go
-target, _ := url.Parse(s.upstreamURL)
-r.Host = target.Host
+r.Host = s.upstreamTarget.Host
 s.proxy.ServeHTTP(w, r) // httputil.ReverseProxy streams r.Body unbounded
 ```
 

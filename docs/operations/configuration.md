@@ -79,7 +79,7 @@ Limiter always enables Redis circuit breaker at startup. Key vars: `CB_FAILURE_R
 | Variable | Notes |
 |----------|-------|
 | `RATE_LIMITER_URL` | **Required** — base URL of central limiter |
-| `UPSTREAM_URL` | Required unless `ENABLE_ROUTING=true` |
+| `UPSTREAM_URL` | Required unless `ENABLE_ROUTING=true`. Must be an absolute `http(s)` URL with a host; an invalid value makes the sidecar exit at startup (`invalid UPSTREAM_URL`) |
 
 ### Proxy and limits
 

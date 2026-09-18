@@ -542,6 +542,30 @@ func TestSidecarMain_RefusesWeakKey(t *testing.T) {
 	}
 }
 
+func TestSidecarMain_RefusesInvalidUpstream(t *testing.T) {
+	for _, raw := range []string{"localhost:9000", "ftp://host", "http://exa mple.com"} {
+		t.Run(raw, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestSidecarMainChild$")
+			cmd.Env = append(os.Environ(),
+				"BE_SIDECAR_MAIN_CHILD=1",
+				"RATE_LIMITER_URL=http://127.0.0.1:1",
+				"INTERNAL_API_KEY=prod-secret-0123456789abcdef",
+				"STRICT_SECURITY=", "INSECURE_DEV_MODE=",
+				"OTEL_EXPORTER_OTLP_ENDPOINT=", "OTEL_SDK_DISABLED=true",
+				"UPSTREAM_URL="+raw,
+			)
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit 1, got err=%v; output:\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "invalid UPSTREAM_URL") {
+				t.Fatalf("output missing invalid UPSTREAM_URL:\n%s", out)
+			}
+		})
+	}
+}
+
 func TestParseUpstreamURL(t *testing.T) {
 	for _, raw := range []string{"http://localhost:9000", "https://api.example.com/base"} {
 		u, err := parseUpstreamURL(raw)

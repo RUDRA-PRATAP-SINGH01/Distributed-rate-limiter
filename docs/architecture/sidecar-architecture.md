@@ -88,13 +88,13 @@ Default TTL: **30ms** (`CACHE_TTL_MS` env). Sweeper: every **10s** expired entri
 | `USE_HIERARCHICAL` | Key format |
 |--------------------|------------|
 | `false` | `userID` |
-| `true` | `{tenantID}\|{userID}\|{path}` |
+| `true` | `{tenantID}\|{userID}\|{r.URL.Path}` (raw request path, not normalized) |
 
 Tenant default: `default` (`cacheKey` method).
 
 ## Per-request admission (no coalescing)
 
-`serveNormal` calls `s.checkRateLimit(context.WithoutCancel(ctx), r, userID)` once per request that misses the denial cache (detached so a client cancel cannot skip the circuit-breaker `Record` and leak a half-open probe; the limiter HTTP client timeout bounds it). With K tokens left and N concurrent requests, exactly K are forwarded (C-04). `golang.org/x/sync/singleflight` was removed: it shared one allow across all waiters and tied every waiter to the leader request's context (H-12).
+`serveNormal` calls `s.checkRateLimit(context.WithoutCancel(ctx), r, userID, tenantID)` once per request that misses the denial cache (detached so a client cancel cannot skip the circuit-breaker `Record` and leak a half-open probe; the limiter HTTP client timeout bounds it). With K tokens left and N concurrent requests, exactly K are forwarded (C-04). `golang.org/x/sync/singleflight` was removed: it shared one allow across all waiters and tied every waiter to the leader request's context (H-12).
 
 - Each call is bounded by the limiter HTTP client timeout (`SIDECAR_LIMITER_HTTP_TIMEOUT_MS`, default 1500ms).
 - A cancelled request aborts only its own limiter call.
