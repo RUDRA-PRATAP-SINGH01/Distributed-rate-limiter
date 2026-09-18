@@ -16,7 +16,7 @@ Without documented deployment, things fall apart fast:
 ## Design goals
 
 1. Single compose entry: `docker compose up --build -d` for standalone.
-2. HA overlay: `docker-compose.ha.yml --profile ha` for Sentinel.
+2. HA overlay: `docker-compose.ha.yml` (with `-f`, no profile flag) for Sentinel.
 3. Explicit secrets: `REDIS_PASSWORD`, `ADMIN_API_KEY`, `INTERNAL_API_KEY`.
 4. Health-gated startup via `depends_on: condition: service_healthy`.
 5. Benchmark-ready: sidecar `:9090` exposed for k6.
@@ -44,7 +44,7 @@ docker compose up --build -d
 **HA deploy:**
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.ha.yml --profile ha up --build -d
+docker compose -f docker-compose.yml -f docker-compose.ha.yml up --build -d
 ```
 
 **Service map:**

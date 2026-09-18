@@ -1,5 +1,5 @@
 # Redis Sentinel HA overlay — use with:
-#   docker compose -f docker-compose.yml -f docker-compose.ha.yml --profile ha up --build
+#   docker compose -f docker-compose.yml -f docker-compose.ha.yml up --build
 #
 # Switches limiter/sidecar to Sentinel mode. Standalone `redis` service is disabled,
 # so every depends_on that named it is overridden to the Sentinel services.

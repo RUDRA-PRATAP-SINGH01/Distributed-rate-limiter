@@ -3,7 +3,7 @@
 ## Start HA stack
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.ha.yml --profile ha up --build -d
+docker compose -f docker-compose.yml -f docker-compose.ha.yml up --build -d
 ```
 
 ## Failover drill

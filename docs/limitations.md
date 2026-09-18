@@ -69,7 +69,8 @@ Authoritative list of what this system **does not** guarantee.
 |------------|--------|----------|
 | Dev secrets in Compose | `dev-key-change-in-prod` etc. | SOURCE-PROVEN |
 | Query identity is off in Compose/Terraform | Set `ALLOW_QUERY_USER_ID=true` only for a local demo; default templates stay `false` (N-06) | SOURCE-PROVEN |
-| HA is opt-in | `docker-compose.ha.yml` profile `ha` — default is standalone Redis | SOURCE-PROVEN |
+| HA is opt-in | `docker-compose.ha.yml` overlay, applied with `-f` next to the base file (no profile flag); default is standalone Redis | SOURCE-PROVEN |
+| HA redis-exporter follows the original master only | Overlay pins `REDIS_ADDR=redis://redis-master:6379`; after a Sentinel failover its metrics still describe the original master | SOURCE-PROVEN |
 
 ---
 

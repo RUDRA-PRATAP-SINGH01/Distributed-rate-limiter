@@ -805,7 +805,7 @@ flowchart TB
 docker compose up --build
 
 # Production-like Sentinel HA
-docker compose -f docker-compose.yml -f docker-compose.ha.yml --profile ha up --build
+docker compose -f docker-compose.yml -f docker-compose.ha.yml up --build
 ```
 
 ### Environment Variables
@@ -1476,7 +1476,7 @@ Every design decision in this project has a cost. Here is an honest accounting.
 ├── tests/sanity/            Live-stack sanity (`go test -tags=sanity`)
 │
 ├── docker-compose.yml       Default stack
-├── docker-compose.ha.yml    Sentinel HA overlay (--profile ha)
+├── docker-compose.ha.yml    Sentinel HA overlay (use with -f docker-compose.yml)
 ├── docker-compose.scale.yml Multi-replica overlay (sidecar-b :9092)
 ├── LICENSE
 ├── go.mod

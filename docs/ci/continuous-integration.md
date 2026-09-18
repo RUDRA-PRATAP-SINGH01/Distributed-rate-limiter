@@ -200,7 +200,7 @@ Resilience contracts against a minimal compose stack. See `chaos/README.md`.
 | k6 benchmarks | `benchmarks/run-all.ps1` |
 | Manual chaos demos | `chaos/chaos_test.ps1`, `chaos/network_partition.py` |
 | Docker compose e2e | `docker compose up` |
-| Sentinel HA drill | `docker-compose.ha.yml --profile ha` |
+| Sentinel HA drill | `docker-compose.ha.yml` overlay |
 
 ---
 
