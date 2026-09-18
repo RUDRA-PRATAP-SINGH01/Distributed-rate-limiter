@@ -92,11 +92,11 @@ Scope = `SHA256(tenant|user)` prefix (32 hex chars) — prevents cross-tenant ke
 | Happy path | One upstream call, one completion |
 | Concurrent duplicates | 1× claim winner, N×409 in-progress |
 | Crash **after** upstream, **before** `Complete` | Lock expires → reclaim → **second upstream possible** |
-| Redis error / client disconnect on `Complete` or `Fail` | 3 attempts with backoff on a detached 1 s context (stale fence is not retried); final failure → error log (scope, request_id) + `idempotency_persist_failures_total{op}`, then same reclaim window as a crash |
+| Redis error / client disconnect on `Complete` or `Fail` | 3 attempts with backoff on a detached 1 s context, only for `ErrStoreUnavailable` (any other error, including a stale fence, is not retried); final failure → error log (scope, request_id) + `idempotency_persist_failures_total{op}`, then same reclaim window as a crash |
 | Response body over the limit | Stored as status + headers (`body_ref=omitted`), replayed without body; trailers still reach the live client |
 | Client disconnects mid-body | ReverseProxy aborts the handler (`http.ErrAbortHandler`); the sidecar persists the status + headers it already sent as body-omitted before re-panicking, so a retry replays instead of re-executing |
 | Replay after complete | Cached response, zero upstream |
-| Rate-limited (429) or limiter unavailable (503) **after** the claim | The upstream never ran, so the sidecar `Release`s the claim (fence-checked delete) instead of storing a failure. A retry re-claims and gets a fresh limiter decision; storing the 429 would replay it for the whole `LockTTL` even after tokens refill. Claim-before-limit is kept so replays of completed keys cost no quota |
+| Rate-limited (429), or limiter unavailable (503) with `FAIL_OPEN=false`, **after** the claim | The upstream never ran, so the sidecar `Release`s the claim (fence-checked delete) instead of storing a failure. A retry re-claims and gets a fresh limiter decision; storing the 429 would replay it for the whole `LockTTL` even after tokens refill. Claim-before-limit is kept so replays of completed keys cost no quota |
 
 **Crash window:** owner dead during `processing` lease TTL + upstream already mutated → at-least-once upstream side effects possible. Documented limitation, not hidden.
 
@@ -155,5 +155,4 @@ Idempotency enabled → sidecar `cb:central-limiter` guard on limiter HTTP; opti
 | `internal/idempotency/store.go` | Claim/Complete/Fail/Release |
 | `internal/idempotency/lua/*.lua` | Atomic semantics |
 | `cmd/sidecar/main.go` | `serveIdempotent`, `forwardIdempotent` |
-| `internal/idempotency/store.go` | Claim/Complete/Fail |
 | `docs/limitations.md` | Explicit non-guarantees |
