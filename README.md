@@ -292,7 +292,7 @@ sequenceDiagram
 
 ## Rate Limiting Algorithms
 
-Three algorithms, all Redis-backed.
+Two flat algorithms, both Redis-backed. The hierarchical limiter is described under Hierarchical Quota Enforcement.
 
 ### Algorithm Selection
 
@@ -349,11 +349,7 @@ flowchart TD
 
 Use for smooth refill: "10 tokens, refill 1 per second." Allows bursts up to capacity, then steady rate.
 
-### 3. Atomic Token Bucket (Production Architecture)
-
-Production uses `RedisAtomicTokenBucket` (`internal/limiter/redis_atomic_token_bucket.go` with embedded `lua/token_bucket.lua`). 
-
-An early naive non-atomic prototype (separate `HGET`/`HSET` commands) suffered from lost updates and over-admission under concurrent load. It was removed (H-03) in favor of the atomic single-EVAL Lua implementation.
+The bucket is one atomic Lua EVAL. An earlier non-atomic prototype (separate HGET/HSET) lost updates and over-admitted under concurrency; it was removed (H-03).
 
 ---
 

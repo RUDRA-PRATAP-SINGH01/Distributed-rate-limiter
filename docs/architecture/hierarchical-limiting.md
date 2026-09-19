@@ -89,7 +89,7 @@ On every `/check_hierarchical` call:
 Client → Sidecar (optional) → GET /check_hierarchical?endpoint=...
   → auth (INTERNAL_API_KEY)
   → override merge (local cache)
-  → hierarchical.lua (4 KEYS, 10 ARGV)
+  → hierarchical.lua (4 KEYS, 9 ARGV)
   → audit record (async)
   → JSON {allowed, remaining}
 ```
